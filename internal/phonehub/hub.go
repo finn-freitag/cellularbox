@@ -415,14 +415,14 @@ func (h *Hub) pushOutboundToConn(pc *phoneConn, msg store.Message) error {
 	return nil
 }
 
-// WaitForMessage blocks until the phone reports sent/delivered/failed for messageID or ctx expires.
-func (h *Hub) WaitForMessage(ctx context.Context, messageID string) (store.Message, error) {
+// SubscribeMessage registers a waiter channel before dispatching so ultra-fast replies cannot race ahead.
+func (h *Hub) SubscribeMessage(messageID string) (<-chan store.Message, func()) {
 	ch := make(chan store.Message, 1)
 	h.mu.Lock()
 	h.msgWaiters[messageID] = append(h.msgWaiters[messageID], ch)
 	h.mu.Unlock()
 
-	defer func() {
+	cancel := func() {
 		h.mu.Lock()
 		list := h.msgWaiters[messageID]
 		for i, c := range list {
@@ -435,7 +435,14 @@ func (h *Hub) WaitForMessage(ctx context.Context, messageID string) (store.Messa
 			delete(h.msgWaiters, messageID)
 		}
 		h.mu.Unlock()
-	}()
+	}
+	return ch, cancel
+}
+
+// WaitForMessage blocks until the phone reports sent/delivered/failed for messageID or ctx expires.
+func (h *Hub) WaitForMessage(ctx context.Context, messageID string) (store.Message, error) {
+	ch, cancel := h.SubscribeMessage(messageID)
+	defer cancel()
 
 	// Check if already terminal after registering waiter to avoid race.
 	if cur, err := h.store.GetMessageByIDAnyUser(ctx, messageID); err == nil {

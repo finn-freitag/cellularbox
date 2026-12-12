@@ -192,6 +192,13 @@ func (s *Server) enqueueAndDispatchSend(ctx context.Context, userID, apiKeyID st
 		return store.Message{}, err
 	}
 
+	var waitCh <-chan store.Message
+	var cancelWait func()
+	if req.Wait {
+		waitCh, cancelWait = s.hub.SubscribeMessage(msg.ID)
+		defer cancelWait()
+	}
+
 	s.events.Publish(userID, "message.created", msg)
 	dispatched := s.hub.DispatchOutbound(msg)
 	if dispatched {
@@ -200,11 +207,18 @@ func (s *Server) enqueueAndDispatchSend(ctx context.Context, userID, apiKeyID st
 		}
 	}
 
-	if req.Wait && dispatched {
-		waitCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		defer cancel()
-		if waited, err := s.hub.WaitForMessage(waitCtx, msg.ID); err == nil {
-			msg = waited
+	if req.Wait && dispatched && waitCh != nil {
+		if msg.Status != "sent" && msg.Status != "delivered" && msg.Status != "failed" {
+			waitCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+			select {
+			case waited := <-waitCh:
+				msg = waited
+			case <-waitCtx.Done():
+				if cur, err := s.store.GetMessageByID(context.Background(), userID, msg.ID); err == nil {
+					msg = cur
+				}
+			}
 		}
 	}
 	return msg, nil

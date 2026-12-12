@@ -149,18 +149,20 @@ func (s *Store) CreateMessage(ctx context.Context, m Message, attachments []Atta
 
 func (s *Store) UpdateMessageStatus(ctx context.Context, phoneID, messageID, status, errorText string, partsCount int) (Message, error) {
 	now := nowISO()
+	// Prevent out-of-order state regressions (e.g. 'dispatched' overwriting 'sent'/'failed', or 'sent' overwriting 'delivered').
+	guard := ` AND (? != 'dispatched' OR status = 'queued') AND (? != 'sent' OR status != 'delivered')`
 	if partsCount > 0 {
 		_, err := s.db.ExecContext(ctx,
-			`UPDATE messages SET status = ?, error_text = ?, parts_count = ?, updated_at = ? WHERE id = ? AND phone_id = ?`,
-			status, errorText, partsCount, now, messageID, phoneID,
+			`UPDATE messages SET status = ?, error_text = ?, parts_count = ?, updated_at = ? WHERE id = ? AND phone_id = ?`+guard,
+			status, errorText, partsCount, now, messageID, phoneID, status, status,
 		)
 		if err != nil {
 			return Message{}, err
 		}
 	} else {
 		_, err := s.db.ExecContext(ctx,
-			`UPDATE messages SET status = ?, error_text = ?, updated_at = ? WHERE id = ? AND phone_id = ?`,
-			status, errorText, now, messageID, phoneID,
+			`UPDATE messages SET status = ?, error_text = ?, updated_at = ? WHERE id = ? AND phone_id = ?`+guard,
+			status, errorText, now, messageID, phoneID, status, status,
 		)
 		if err != nil {
 			return Message{}, err

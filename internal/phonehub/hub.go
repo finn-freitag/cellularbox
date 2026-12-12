@@ -1,0 +1,551 @@
+package phonehub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/finn-freitag/cellularbox/internal/auth"
+	"github.com/finn-freitag/cellularbox/internal/events"
+	"github.com/finn-freitag/cellularbox/internal/store"
+	"github.com/finn-freitag/cellularbox/internal/ussd"
+	"github.com/finn-freitag/cellularbox/internal/webhooks"
+)
+
+var (
+	ErrPhoneOffline = errors.New("phone is offline")
+	ErrUSSDTimeout  = errors.New("ussd request timed out")
+)
+
+type USSDResult struct {
+	Raw      string `json:"raw"`
+	Amount   string `json:"amount"`
+	Currency string `json:"currency"`
+	Error    string `json:"error,omitempty"`
+}
+
+type phoneConn struct {
+	phoneID string
+	userID  string
+	ws      *websocket.Conn
+	writeMu sync.Mutex
+	closed  chan struct{}
+}
+
+func (c *phoneConn) sendJSON(v any) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	return c.ws.WriteJSON(v)
+}
+
+type inboundFrame struct {
+	Type           string   `json:"type"`
+	PhoneNumber    string   `json:"phone_number"`
+	Carrier        string   `json:"carrier"`
+	DeviceModel    string   `json:"device_model"`
+	AndroidVersion string   `json:"android_version"`
+	AppVersion     string   `json:"app_version"`
+	SimSlot        int      `json:"sim_slot"`
+	BatteryPct     int      `json:"battery_pct"`
+	SignalDbm      int      `json:"signal_dbm"`
+	Capabilities   []string `json:"capabilities"`
+
+	// sms_received
+	UID        string `json:"uid"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	Body       string `json:"body"`
+	PartsCount int    `json:"parts_count"`
+
+	// message_status
+	MessageID string `json:"message_id"`
+	Status    string `json:"status"`
+	Error     string `json:"error"`
+
+	// ussd_result
+	RequestID string `json:"request_id"`
+	Raw       string `json:"raw"`
+}
+
+type Hub struct {
+	store    *store.Store
+	events   *events.Broker
+	webhooks *webhooks.Dispatcher
+
+	mu          sync.RWMutex
+	conns       map[string]*phoneConn
+	msgWaiters  map[string][]chan store.Message
+	ussdWaiters map[string]chan USSDResult
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func NewHub(st *store.Store, ev *events.Broker, wh *webhooks.Dispatcher) *Hub {
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &Hub{
+		store:       st,
+		events:      ev,
+		webhooks:    wh,
+		conns:       make(map[string]*phoneConn),
+		msgWaiters:  make(map[string][]chan store.Message),
+		ussdWaiters: make(map[string]chan USSDResult),
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+	h.wg.Add(1)
+	go h.ussdSchedulerLoop()
+	return h
+}
+
+func (h *Hub) Close() {
+	h.cancel()
+	h.mu.Lock()
+	for _, c := range h.conns {
+		_ = c.ws.Close()
+	}
+	h.mu.Unlock()
+	h.wg.Wait()
+}
+
+func (h *Hub) IsOnline(phoneID string) bool {
+	h.mu.RLock()
+	_, ok := h.conns[phoneID]
+	h.mu.RUnlock()
+	return ok
+}
+
+func (h *Hub) AnnotatePhones(phones []store.Phone) []store.Phone {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for i := range phones {
+		_, phones[i].Online = h.conns[phones[i].ID]
+	}
+	return phones
+}
+
+func (h *Hub) DisconnectPhone(phoneID string) {
+	h.mu.Lock()
+	c, ok := h.conns[phoneID]
+	if ok {
+		delete(h.conns, phoneID)
+	}
+	h.mu.Unlock()
+	if ok {
+		_ = c.ws.Close()
+	}
+}
+
+// ServePhoneWS manages the lifecycle of a connected Android phone WebSocket session.
+func (h *Hub) ServePhoneWS(phone store.Phone, ws *websocket.Conn) {
+	pc := &phoneConn{
+		phoneID: phone.ID,
+		userID:  phone.UserID,
+		ws:      ws,
+		closed:  make(chan struct{}),
+	}
+
+	h.mu.Lock()
+	old := h.conns[phone.ID]
+	h.conns[phone.ID] = pc
+	h.mu.Unlock()
+	if old != nil {
+		_ = old.ws.Close()
+	}
+
+	_ = h.store.TouchPhoneSeen(h.ctx, phone.ID, -1, 0)
+	if refreshed, err := h.store.GetPhoneByIDAnyUser(h.ctx, phone.ID); err == nil {
+		refreshed.Online = true
+		h.events.Publish(phone.UserID, "phone.updated", refreshed)
+	}
+
+	_ = pc.sendJSON(map[string]any{
+		"type":             "welcome",
+		"phone_id":         phone.ID,
+		"name":             phone.Name,
+		"effective_number": phone.PhoneNumber,
+		"ussd_code":        phone.USSDCode,
+	})
+
+	// Drain any queued outbound SMS/MMS immediately upon connection.
+	go h.drainQueuedOutbound(pc)
+
+	ws.SetReadLimit(2 * 1024 * 1024)
+	_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
+	ws.SetPongHandler(func(string) error {
+		_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return nil
+	})
+
+	// Server-side ping ticker keeps NAT mappings alive on mobile carriers.
+	pingDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingDone:
+				return
+			case <-h.ctx.Done():
+				return
+			case <-ticker.C:
+				pc.writeMu.Lock()
+				_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := ws.WriteMessage(websocket.PingMessage, nil)
+				pc.writeMu.Unlock()
+				if err != nil {
+					_ = ws.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	defer func() {
+		close(pingDone)
+		close(pc.closed)
+		_ = ws.Close()
+		h.mu.Lock()
+		stillCurrent := h.conns[phone.ID] == pc
+		if stillCurrent {
+			delete(h.conns, phone.ID)
+		}
+		h.mu.Unlock()
+		if stillCurrent {
+			if p, err := h.store.GetPhoneByIDAnyUser(context.Background(), phone.ID); err == nil {
+				p.Online = false
+				h.events.Publish(phone.UserID, "phone.updated", p)
+			}
+		}
+	}()
+
+	for {
+		_, data, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
+
+		var frame inboundFrame
+		if err := json.Unmarshal(data, &frame); err != nil {
+			slog.Warn("invalid phone ws frame", "phone_id", phone.ID, "err", err)
+			continue
+		}
+		h.handleFrame(pc, frame)
+	}
+}
+
+func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
+	ctx := context.Background()
+	switch f.Type {
+	case "hello", "telemetry":
+		p, err := h.store.UpdatePhoneTelemetry(ctx, pc.phoneID, store.PhoneTelemetry{
+			ReportedNumber: f.PhoneNumber,
+			Carrier:        f.Carrier,
+			DeviceModel:    f.DeviceModel,
+			AndroidVersion: f.AndroidVersion,
+			AppVersion:     f.AppVersion,
+			SimSlot:        f.SimSlot,
+			BatteryPct:     f.BatteryPct,
+			SignalDbm:      f.SignalDbm,
+			Capabilities:   f.Capabilities,
+		})
+		if err == nil {
+			p.Online = true
+			h.events.Publish(pc.userID, "phone.updated", p)
+		}
+		_ = pc.sendJSON(map[string]any{"type": "hello_ack", "effective_number": p.PhoneNumber})
+
+	case "heartbeat", "ping":
+		_ = h.store.TouchPhoneSeen(ctx, pc.phoneID, f.BatteryPct, f.SignalDbm)
+		_ = pc.sendJSON(map[string]any{"type": "pong"})
+
+	case "sms_received":
+		p, err := h.store.GetPhoneByIDAnyUser(ctx, pc.phoneID)
+		if err != nil {
+			return
+		}
+		toNum := f.To
+		if toNum == "" {
+			toNum = p.PhoneNumber
+		}
+		msg, dup, err := h.store.CreateMessage(ctx, store.Message{
+			UserID:      pc.userID,
+			PhoneID:     pc.phoneID,
+			PhoneMsgUID: f.UID,
+			Direction:   "inbound",
+			Kind:        "sms",
+			FromNumber:  f.From,
+			ToNumber:    toNum,
+			Body:        f.Body,
+			Status:      "received",
+			PartsCount:  max(1, f.PartsCount),
+		}, nil)
+		if err != nil {
+			slog.Error("save incoming sms", "phone_id", pc.phoneID, "err", err)
+			return
+		}
+		_ = pc.sendJSON(map[string]any{
+			"type":       "ack",
+			"uid":        f.UID,
+			"message_id": msg.ID,
+		})
+		if !dup {
+			h.events.Publish(pc.userID, "message.created", msg)
+			h.webhooks.DispatchIncoming(p, msg)
+		}
+
+	case "message_status":
+		if f.MessageID == "" {
+			return
+		}
+		status := f.Status
+		switch status {
+		case "sent", "delivered", "failed", "dispatched":
+		default:
+			return
+		}
+		msg, err := h.store.UpdateMessageStatus(ctx, pc.phoneID, f.MessageID, status, f.Error, f.PartsCount)
+		if err != nil {
+			return
+		}
+		h.events.Publish(pc.userID, "message.updated", msg)
+		if status == "sent" || status == "delivered" || status == "failed" {
+			h.notifyMessageWaiters(msg)
+		}
+
+	case "ussd_result":
+		p, err := h.store.GetPhoneByIDAnyUser(ctx, pc.phoneID)
+		if err != nil {
+			return
+		}
+		amt, cur := ussd.ParseBalance(f.Raw, p.USSDRegex)
+		updated, err := h.store.UpdatePhoneBalance(ctx, pc.phoneID, amt, cur, f.Raw, f.Error)
+		if err == nil {
+			updated.Online = h.IsOnline(pc.phoneID)
+			h.events.Publish(pc.userID, "phone.updated", updated)
+		}
+		if f.RequestID != "" {
+			h.mu.Lock()
+			ch, ok := h.ussdWaiters[f.RequestID]
+			if ok {
+				delete(h.ussdWaiters, f.RequestID)
+			}
+			h.mu.Unlock()
+			if ok {
+				ch <- USSDResult{
+					Raw:      f.Raw,
+					Amount:   amt,
+					Currency: cur,
+					Error:    f.Error,
+				}
+			}
+		}
+	}
+}
+
+func (h *Hub) drainQueuedOutbound(pc *phoneConn) {
+	msgs, err := h.store.ListQueuedOutboundForPhone(context.Background(), pc.phoneID)
+	if err != nil {
+		return
+	}
+	for _, m := range msgs {
+		_ = h.pushOutboundToConn(pc, m)
+	}
+}
+
+// DispatchOutbound pushes an already-persisted outbound SMS or MMS to the phone if online.
+// If the phone is currently offline, the message stays in 'queued' state and will be sent automatically upon reconnect.
+func (h *Hub) DispatchOutbound(msg store.Message) bool {
+	h.mu.RLock()
+	pc := h.conns[msg.PhoneID]
+	h.mu.RUnlock()
+	if pc == nil {
+		return false
+	}
+	return h.pushOutboundToConn(pc, msg) == nil
+}
+
+func (h *Hub) pushOutboundToConn(pc *phoneConn, msg store.Message) error {
+	var payload map[string]any
+	if msg.Kind == "mms" {
+		atts := make([]map[string]any, 0, len(msg.Attachments))
+		for _, a := range msg.Attachments {
+			atts = append(atts, map[string]any{
+				"id":           a.ID,
+				"filename":     a.Filename,
+				"content_type": a.ContentType,
+				"size_bytes":   a.SizeBytes,
+				"download_url": fmt.Sprintf("/api/phone/media/%s", a.ID),
+			})
+		}
+		payload = map[string]any{
+			"type":        "send_mms",
+			"message_id":  msg.ID,
+			"to":          msg.ToNumber,
+			"subject":     msg.Subject,
+			"body":        msg.Body,
+			"attachments": atts,
+		}
+	} else {
+		payload = map[string]any{
+			"type":       "send_sms",
+			"message_id": msg.ID,
+			"to":         msg.ToNumber,
+			"body":       msg.Body,
+		}
+	}
+
+	if err := pc.sendJSON(payload); err != nil {
+		return err
+	}
+	if msg.Status == "queued" {
+		if updated, err := h.store.UpdateMessageStatus(context.Background(), pc.phoneID, msg.ID, "dispatched", "", 0); err == nil {
+			h.events.Publish(pc.userID, "message.updated", updated)
+		}
+	}
+	return nil
+}
+
+// WaitForMessage blocks until the phone reports sent/delivered/failed for messageID or ctx expires.
+func (h *Hub) WaitForMessage(ctx context.Context, messageID string) (store.Message, error) {
+	ch := make(chan store.Message, 1)
+	h.mu.Lock()
+	h.msgWaiters[messageID] = append(h.msgWaiters[messageID], ch)
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		list := h.msgWaiters[messageID]
+		for i, c := range list {
+			if c == ch {
+				h.msgWaiters[messageID] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(h.msgWaiters[messageID]) == 0 {
+			delete(h.msgWaiters, messageID)
+		}
+		h.mu.Unlock()
+	}()
+
+	// Check if already terminal after registering waiter to avoid race.
+	if cur, err := h.store.GetMessageByIDAnyUser(ctx, messageID); err == nil {
+		if cur.Status == "sent" || cur.Status == "delivered" || cur.Status == "failed" {
+			return cur, nil
+		}
+	}
+
+	select {
+	case m := <-ch:
+		return m, nil
+	case <-ctx.Done():
+		cur, err := h.store.GetMessageByIDAnyUser(context.Background(), messageID)
+		return cur, err
+	}
+}
+
+func (h *Hub) notifyMessageWaiters(msg store.Message) {
+	h.mu.Lock()
+	waiters := h.msgWaiters[msg.ID]
+	delete(h.msgWaiters, msg.ID)
+	h.mu.Unlock()
+	for _, ch := range waiters {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+// TriggerUSSD sends a USSD request to an online phone and optionally waits for the carrier response.
+func (h *Hub) TriggerUSSD(ctx context.Context, phone store.Phone, overrideCode string, wait bool) (USSDResult, error) {
+	code := overrideCode
+	if code == "" {
+		code = phone.USSDCode
+	}
+	if code == "" {
+		return USSDResult{}, errors.New("no USSD code configured for this phone")
+	}
+
+	h.mu.RLock()
+	pc := h.conns[phone.ID]
+	h.mu.RUnlock()
+	if pc == nil {
+		return USSDResult{}, ErrPhoneOffline
+	}
+
+	reqID := auth.NewID("ussd")
+	var ch chan USSDResult
+	if wait {
+		ch = make(chan USSDResult, 1)
+		h.mu.Lock()
+		h.ussdWaiters[reqID] = ch
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.ussdWaiters, reqID)
+			h.mu.Unlock()
+		}()
+	}
+
+	if err := pc.sendJSON(map[string]any{
+		"type":       "run_ussd",
+		"request_id": reqID,
+		"code":       code,
+	}); err != nil {
+		return USSDResult{}, err
+	}
+
+	if !wait {
+		return USSDResult{}, nil
+	}
+	select {
+	case res := <-ch:
+		return res, nil
+	case <-ctx.Done():
+		return USSDResult{}, ErrUSSDTimeout
+	}
+}
+
+func (h *Hub) ussdSchedulerLoop() {
+	defer h.wg.Done()
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-ticker.C:
+			phones, err := h.store.ListAllPhones(h.ctx)
+			if err != nil {
+				continue
+			}
+			now := time.Now().UTC()
+			for _, p := range phones {
+				if p.USSDIntervalMin <= 0 || p.USSDCode == "" || !h.IsOnline(p.ID) {
+					continue
+				}
+				due := false
+				if p.BalanceUpdatedAt == "" {
+					due = true
+				} else if last, err := time.Parse(time.RFC3339Nano, p.BalanceUpdatedAt); err == nil {
+					if now.Sub(last) >= time.Duration(p.USSDIntervalMin)*time.Minute {
+						due = true
+					}
+				}
+				if due {
+					_, _ = h.TriggerUSSD(h.ctx, p, "", false)
+				}
+			}
+		}
+	}
+}

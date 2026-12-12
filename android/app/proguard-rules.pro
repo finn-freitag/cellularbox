@@ -1,0 +1,3 @@
+-keepattributes Signature,*Annotation*,EnclosingMethod,InnerClasses
+-dontwarn okhttp3.**
+-dontwarn okio.**

@@ -1,0 +1,207 @@
+openapi: 3.1.0
+info:
+  title: CellularBox API
+  version: 1.0.0
+  description: |
+    Self-hosted SMS, MMS, and SIM USSD gateway API backed by connected Android 6.0+ phones.
+    Authenticate application requests using `Authorization: Bearer cb_key_...` or `X-API-Key: cb_key_...`.
+  license:
+    name: MIT
+servers:
+  - url: /
+security:
+  - BearerAPIKey: []
+  - HeaderAPIKey: []
+components:
+  securitySchemes:
+    BearerAPIKey:
+      type: http
+      scheme: bearer
+      bearerFormat: cb_key
+    HeaderAPIKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  schemas:
+    Error:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code: { type: string }
+    Attachment:
+      type: object
+      properties:
+        id: { type: string }
+        filename: { type: string }
+        content_type: { type: string }
+        size_bytes: { type: integer }
+        url: { type: string }
+    Message:
+      type: object
+      properties:
+        id: { type: string }
+        seq: { type: integer }
+        phone_id: { type: string }
+        direction: { type: string, enum: [outbound, inbound] }
+        type: { type: string, enum: [sms, mms] }
+        from: { type: string }
+        to: { type: string }
+        subject: { type: string }
+        body: { type: string }
+        status: { type: string, enum: [queued, dispatched, sent, delivered, failed, received] }
+        error: { type: string }
+        parts_count: { type: integer }
+        attachments:
+          type: array
+          items: { $ref: "#/components/schemas/Attachment" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Phone:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        phone_number: { type: string }
+        carrier: { type: string }
+        device_model: { type: string }
+        android_version: { type: string }
+        battery_pct: { type: integer }
+        online: { type: boolean }
+        balance_amount: { type: string }
+        balance_currency: { type: string }
+        balance_raw: { type: string }
+        balance_updated_at: { type: string }
+paths:
+  /api/healthz:
+    get:
+      summary: Health check
+      security: []
+      responses:
+        "200":
+          description: Service is healthy
+  /api/v1/messages/send:
+    post:
+      summary: Send an SMS or MMS message
+      description: Accepts either `application/json` (with optional base64 `attachments`) or `multipart/form-data` (with uploaded media files).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to]
+              properties:
+                to: { type: string, example: "+491701234567" }
+                from: { type: string, description: "Optional sender phone number to select a specific connected phone" }
+                phone_id: { type: string, description: "Optional phone ID (phn_...)" }
+                type: { type: string, enum: [sms, mms] }
+                subject: { type: string, description: "Optional MMS subject" }
+                body: { type: string, example: "Hello from CellularBox!" }
+                wait: { type: boolean, description: "Wait up to 25s for the phone radio to confirm sent/failed" }
+                require_online: { type: boolean, description: "Fail immediately with 409 if the target phone is offline instead of queuing" }
+                attachments:
+                  type: array
+                  items:
+                    type: object
+                    required: [filename, content_type, data_base64]
+                    properties:
+                      filename: { type: string }
+                      content_type: { type: string }
+                      data_base64: { type: string }
+          multipart/form-data:
+            schema:
+              type: object
+              required: [to]
+              properties:
+                to: { type: string }
+                from: { type: string }
+                phone_id: { type: string }
+                subject: { type: string }
+                body: { type: string }
+                wait: { type: boolean }
+                attachments:
+                  type: array
+                  items: { type: string, format: binary }
+      responses:
+        "200":
+          description: Message sent (when wait=true and confirmed)
+        "202":
+          description: Message queued/dispatched to phone
+        "403":
+          description: Recipient or phone not permitted for this API key
+  /api/v1/messages/incoming:
+    get:
+      summary: Fetch latest incoming SMS and MMS messages
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, default: 50, maximum: 200 }
+        - in: query
+          name: since_seq
+          schema: { type: integer }
+          description: Return only messages with `seq > since_seq` for lossless polling
+        - in: query
+          name: since
+          schema: { type: string, format: date-time }
+        - in: query
+          name: from
+          schema: { type: string }
+        - in: query
+          name: phone_id
+          schema: { type: string }
+        - in: query
+          name: type
+          schema: { type: string, enum: [sms, mms] }
+      responses:
+        "200":
+          description: List of permitted incoming messages
+  /api/v1/messages:
+    get:
+      summary: List inbound and outbound messages visible to this API key
+      responses:
+        "200":
+          description: List of messages
+  /api/v1/messages/{id}:
+    get:
+      summary: Get a single message by ID
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Message detail
+  /api/v1/messages/{id}/attachments/{attId}:
+    get:
+      summary: Download an MMS attachment binary
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: attId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Raw binary attachment stream
+  /api/v1/phones:
+    get:
+      summary: List connected phones and prepaid balances visible to this API key
+      responses:
+        "200":
+          description: List of phones
+  /api/v1/phones/{id}/ussd:
+    post:
+      summary: Trigger a live USSD prepaid balance refresh on a phone (requires allow_ussd on API key)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: USSD balance response

@@ -1,0 +1,382 @@
+package api_test
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/finn-freitag/cellularbox/docs"
+	"github.com/finn-freitag/cellularbox/internal/api"
+	"github.com/finn-freitag/cellularbox/internal/auth"
+	"github.com/finn-freitag/cellularbox/internal/config"
+	"github.com/finn-freitag/cellularbox/internal/events"
+	"github.com/finn-freitag/cellularbox/internal/phonehub"
+	"github.com/finn-freitag/cellularbox/internal/store"
+	"github.com/finn-freitag/cellularbox/internal/webhooks"
+)
+
+func TestFullEndToEndGateway(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		ListenAddr:      ":0",
+		DataDir:         tmp,
+		DBPath:          filepath.Join(tmp, "test.db"),
+		MediaDir:        filepath.Join(tmp, "media"),
+		MaxAttachmentMB: 10,
+		SessionTTLHours: 24,
+	}
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ev := events.NewBroker()
+	wh := webhooks.NewDispatcher(st, ev, cfg.MediaDir, "")
+	wh.RetryDelays = []time.Duration{0}
+	defer wh.Close()
+
+	hub := phonehub.NewHub(st, ev, wh)
+	defer hub.Close()
+
+	srvHandler, err := api.NewServer(cfg, st, ev, wh, hub, docs.OpenAPIYAML)
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srvHandler)
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	uiClient := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+
+	uiReq := func(method, path string, body any) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Requested-With", "CellularBox")
+		resp, err := uiClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// 1. Setup initial admin account
+	resp, raw := uiReq(http.MethodPost, "/api/ui/setup", map[string]string{
+		"email":    "finn@example.com",
+		"name":     "Finn",
+		"password": "super-secret-password",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed (%d): %s", resp.StatusCode, raw)
+	}
+
+	// 2. Create a Phone Access Token with USSD code *100#
+	resp, raw = uiReq(http.MethodPost, "/api/ui/phones", map[string]string{
+		"name":      "Nexus 5X (Android 6.0)",
+		"ussd_code": "*100#",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create phone failed (%d): %s", resp.StatusCode, raw)
+	}
+	var createPhoneResp struct {
+		Phone store.Phone `json:"phone"`
+		Token string      `json:"token"`
+	}
+	_ = json.Unmarshal(raw, &createPhoneResp)
+	if !strings.HasPrefix(createPhoneResp.Token, "cb_pat_") {
+		t.Fatalf("unexpected phone token: %s", createPhoneResp.Token)
+	}
+	phoneID := createPhoneResp.Phone.ID
+
+	// 3. Connect simulated Android 6.0 phone over WebSocket
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/phone/ws"
+	wsHeaders := http.Header{}
+	wsHeaders.Set("Authorization", "Bearer "+createPhoneResp.Token)
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
+	if err != nil {
+		t.Fatalf("phone ws dial: %v", err)
+	}
+	defer ws.Close()
+
+	// Send hello reporting phone number
+	if err := ws.WriteJSON(map[string]any{
+		"type":            "hello",
+		"phone_number":    "+4915199988877",
+		"carrier":         "Telekom.de",
+		"device_model":    "LGE Nexus 5X",
+		"android_version": "6.0.1 (API 23)",
+		"app_version":     "1.0.0",
+		"battery_pct":     94,
+		"capabilities":    []string{"sms", "mms", "ussd"},
+	}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+
+	// Background fake phone loop responding to send_sms, send_mms, and run_ussd!
+	var wsWriteMu sync.Mutex
+	wsSend := func(v any) {
+		wsWriteMu.Lock()
+		defer wsWriteMu.Unlock()
+		_ = ws.WriteJSON(v)
+	}
+	downloadedMMS := make(chan []byte, 1)
+	go func() {
+		for {
+			var frame map[string]any
+			if err := ws.ReadJSON(&frame); err != nil {
+				return
+			}
+			switch frame["type"] {
+			case "send_sms":
+				wsSend(map[string]any{
+					"type":       "message_status",
+					"message_id": frame["message_id"],
+					"status":     "sent",
+				})
+			case "send_mms":
+				atts, _ := frame["attachments"].([]any)
+				if len(atts) > 0 {
+					att0, _ := atts[0].(map[string]any)
+					dlURL, _ := att0["download_url"].(string)
+					req, _ := http.NewRequest(http.MethodGet, ts.URL+dlURL, nil)
+					req.Header.Set("Authorization", "Bearer "+createPhoneResp.Token)
+					if r, err := http.DefaultClient.Do(req); err == nil {
+						b, _ := io.ReadAll(r.Body)
+						_ = r.Body.Close()
+						downloadedMMS <- b
+					}
+				}
+				wsSend(map[string]any{
+					"type":       "message_status",
+					"message_id": frame["message_id"],
+					"status":     "sent",
+				})
+			case "run_ussd":
+				wsSend(map[string]any{
+					"type":       "ussd_result",
+					"request_id": frame["request_id"],
+					"raw":        "Ihr aktuelles Guthaben beträgt 19,85 EUR.",
+				})
+			}
+		}
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	// 4. Trigger USSD balance refresh and verify parsed balance
+	resp, raw = uiReq(http.MethodPost, "/api/ui/phones/"+phoneID+"/ussd", map[string]string{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ussd failed (%d): %s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"19.85"`) || !strings.Contains(string(raw), `"EUR"`) {
+		t.Fatalf("expected 19.85 EUR in ussd response, got: %s", raw)
+	}
+
+	// 5. Create scoped API key: send ONLY to +491701112223, receive ONLY from +491605556667
+	resp, raw = uiReq(http.MethodPost, "/api/ui/api-keys", store.APIKeySpec{
+		Name:           "Scoped App",
+		SendMode:       "allowlist",
+		SendNumbers:    []string{"+491701112223"},
+		ReceiveMode:    "allowlist",
+		ReceiveNumbers: []string{"+491605556667"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create api key failed (%d): %s", resp.StatusCode, raw)
+	}
+	var keyResp struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(raw, &keyResp)
+
+	apiReq := func(method, path string, body any) (*http.Response, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+keyResp.Secret)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		return r, b
+	}
+
+	// 6. Attempt sending SMS to disallowed number -> 403 Forbidden
+	resp, _ = apiReq(http.MethodPost, "/api/v1/messages/send", map[string]any{
+		"to":   "+491709999999",
+		"body": "Should be blocked",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed recipient, got %d", resp.StatusCode)
+	}
+
+	// 7. Send SMS to allowed number with wait=true -> 200 OK (confirmed sent by simulated phone!)
+	resp, raw = apiReq(http.MethodPost, "/api/v1/messages/send", map[string]any{
+		"to":   "+49 170 1112223",
+		"body": "Hello via CellularBox!",
+		"wait": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send allowed sms failed (%d): %s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"status":"sent"`) {
+		t.Fatalf("expected sent status, got %s", raw)
+	}
+
+	// 8. Send MMS with binary attachment -> phone downloads exact bytes
+	imgBytes := []byte("FAKE_JPEG_DATA_FOR_MMS_TEST")
+	resp, raw = apiReq(http.MethodPost, "/api/v1/messages/send", map[string]any{
+		"to":      "+491701112223",
+		"subject": "Test Photo",
+		"body":    "See attached image",
+		"wait":    true,
+		"attachments": []map[string]string{
+			{
+				"filename":     "pic.jpg",
+				"content_type": "image/jpeg",
+				"data_base64":  base64.StdEncoding.EncodeToString(imgBytes),
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send mms failed (%d): %s", resp.StatusCode, raw)
+	}
+	select {
+	case got := <-downloadedMMS:
+		if !bytes.Equal(got, imgBytes) {
+			t.Fatalf("phone downloaded wrong mms bytes: %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for phone to download mms attachment")
+	}
+
+	// 9. Register incoming webhook and verify HMAC signature on incoming SMS & MMS
+	type receivedHook struct {
+		sig  string
+		ts   string
+		body []byte
+	}
+	hookCh := make(chan receivedHook, 4)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		hookCh <- receivedHook{
+			sig:  r.Header.Get("X-CellularBox-Signature"),
+			ts:   r.Header.Get("X-CellularBox-Timestamp"),
+			body: b,
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	whSecret := "my-webhook-signing-secret"
+	resp, raw = uiReq(http.MethodPost, "/api/ui/webhooks", store.WebhookSpec{
+		Name:    "Test Receiver",
+		URL:     hookSrv.URL,
+		Secret:  whSecret,
+		Enabled: true,
+		Events:  []string{"sms.received", "mms.received"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create webhook failed (%d): %s", resp.StatusCode, raw)
+	}
+
+	// Simulate two incoming SMS: one from allowed sender, one from another sender
+	wsSend(map[string]any{
+		"type": "sms_received",
+		"uid":  "sms-uid-1",
+		"from": "+491605556667",
+		"body": "OTP 482910",
+	})
+	wsSend(map[string]any{
+		"type": "sms_received",
+		"uid":  "sms-uid-2",
+		"from": "+491600000000",
+		"body": "Private SMS not for scoped key",
+	})
+
+	// Verify webhook received event with valid HMAC signature
+	select {
+	case hk := <-hookCh:
+		wantSig := auth.SignWebhookHMAC(whSecret, hk.ts, hk.body)
+		if hk.sig != wantSig {
+			t.Fatalf("webhook signature mismatch: got %q, want %q", hk.sig, wantSig)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for webhook call")
+	}
+	// Drain second webhook call
+	select {
+	case <-hookCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second webhook call")
+	}
+
+	// 10. Simulate incoming MMS via multipart upload from phone
+	var mpBuf bytes.Buffer
+	mpW := multipart.NewWriter(&mpBuf)
+	_ = mpW.WriteField("uid", "mms-uid-1")
+	_ = mpW.WriteField("from", "+491605556667")
+	_ = mpW.WriteField("subject", "Holiday")
+	_ = mpW.WriteField("body", "Greetings!")
+	part, _ := mpW.CreateFormFile("files", "sunset.png")
+	_, _ = part.Write([]byte("PNG_BINARY_CONTENT"))
+	_ = mpW.Close()
+
+	mmsReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/phone/mms/incoming", &mpBuf)
+	mmsReq.Header.Set("Content-Type", mpW.FormDataContentType())
+	mmsReq.Header.Set("Authorization", "Bearer "+createPhoneResp.Token)
+	mmsResp, err := http.DefaultClient.Do(mmsReq)
+	if err != nil || mmsResp.StatusCode != http.StatusOK {
+		t.Fatalf("phone incoming mms upload failed: %v", err)
+	}
+	_ = mmsResp.Body.Close()
+
+	// 11. Fetch latest incoming messages with the scoped API key: must ONLY return the 2 messages from +491605556667!
+	resp, raw = apiReq(http.MethodGet, "/api/v1/messages/incoming", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get incoming failed (%d): %s", resp.StatusCode, raw)
+	}
+	var incResp struct {
+		Messages []store.Message `json:"messages"`
+	}
+	_ = json.Unmarshal(raw, &incResp)
+	if len(incResp.Messages) != 2 {
+		t.Fatalf("expected exactly 2 permitted incoming messages, got %d: %s", len(incResp.Messages), raw)
+	}
+	if strings.Contains(string(raw), "Private SMS not for scoped key") {
+		t.Fatal("scoped API key leaked incoming message from disallowed sender!")
+	}
+}

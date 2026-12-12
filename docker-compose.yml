@@ -1,0 +1,22 @@
+services:
+  cellularbox:
+    image: ghcr.io/finn-freitag/cellularbox:${CELLULARBOX_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${CELLULARBOX_BIND:-127.0.0.1:8080}:8080"
+    environment:
+      CELLULARBOX_LISTEN: ":8080"
+      CELLULARBOX_DATA_DIR: "/data"
+      CELLULARBOX_PUBLIC_URL: "${CELLULARBOX_PUBLIC_URL:-}"
+      CELLULARBOX_TRUST_PROXY: "${CELLULARBOX_TRUST_PROXY:-true}"
+      CELLULARBOX_MAX_ATTACHMENT_MB: "${CELLULARBOX_MAX_ATTACHMENT_MB:-15}"
+      CELLULARBOX_ADMIN_EMAIL: "${CELLULARBOX_ADMIN_EMAIL:-}"
+      CELLULARBOX_ADMIN_PASSWORD: "${CELLULARBOX_ADMIN_PASSWORD:-}"
+    volumes:
+      - cellularbox_data:/data
+
+volumes:
+  cellularbox_data:

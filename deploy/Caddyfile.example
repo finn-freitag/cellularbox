@@ -1,0 +1,7 @@
+# Example Caddy reverse proxy configuration for CellularBox.
+# Automatically provisions Let's Encrypt TLS and proxies HTTP, SSE, and Phone WebSockets.
+
+sms.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+}

@@ -1,0 +1,179 @@
+name: Release (Docker & Android APK)
+
+# Publishes:
+#   1. Multi-arch Docker image: ghcr.io/finn-freitag/cellularbox (linux/amd64, linux/arm64)
+#      - main branch -> :edge, :sha-<short>
+#      - v* tags     -> :X.Y.Z, :X.Y, :sha-<short>, and :latest (when newest release tag)
+#   2. Android 6.0+ APK:
+#      - main branch -> uploaded as workflow build artifact
+#      - v* tags     -> attached to GitHub Release as CellularBox-<tag>.apk
+#
+# Optional repository secrets for persistent release APK signing across updates:
+#   ANDROID_KEYSTORE_BASE64   – base64-encoded .jks/.keystore file
+#   ANDROID_KEYSTORE_PASSWORD – keystore password
+#   ANDROID_KEY_ALIAS         – signing key alias
+#   ANDROID_KEY_PASSWORD      – signing key password
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  docker:
+    name: Docker Image (GHCR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check if newest semver release
+        id: release
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          latest=false
+          if [ "$REF_TYPE" = tag ] && printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            newest=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [ "$newest" = "$REF_NAME" ]; then latest=true; fi
+          fi
+          echo "latest=$latest" >>"$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/finn-freitag/cellularbox
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=latest,enable=${{ steps.release.outputs.latest == 'true' }}
+            type=edge,branch=main
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+          labels: |
+            org.opencontainers.image.title=CellularBox
+            org.opencontainers.image.description=Self-hosted SMS, MMS, and SIM USSD gateway dashboard backed by Android 6.0+ phones
+            org.opencontainers.image.licenses=MIT
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=release-cellularbox
+          cache-to: type=gha,mode=max,scope=release-cellularbox
+
+  apk:
+    name: Android APK (Android 6.0+)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Determine APK version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            ver_name="${REF_NAME#v}"
+            artifact_name="CellularBox-${REF_NAME}.apk"
+          else
+            ver_name="1.0.0-edge.${RUN_NUM}"
+            artifact_name="CellularBox-edge-${RUN_NUM}.apk"
+          fi
+          echo "version_name=$ver_name" >> "$GITHUB_OUTPUT"
+          echo "version_code=$RUN_NUM" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+
+      - name: Build & sign Android 6.0+ Release APK
+        working-directory: android
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set; signing APK with v1+v2 debug keystore."
+          fi
+          ./gradlew assembleRelease --no-daemon
+          rm -f "$RUNNER_TEMP/release.jks"
+
+          APK_IN="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="$RUNNER_TEMP/${{ steps.ver.outputs.artifact_name }}"
+          cp "$APK_IN" "$APK_OUT"
+
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BT/apksigner" verify --min-sdk-version 23 --verbose "$APK_OUT"
+          echo "APK_PATH=$APK_OUT" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ver.outputs.artifact_name }}
+          path: ${{ env.APK_PATH }}
+
+      - name: Publish GitHub Release on v* tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --target "${{ github.sha }}" \
+              --title "CellularBox $TAG" \
+              --generate-notes
+          fi

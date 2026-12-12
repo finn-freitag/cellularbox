@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.CellularBox" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/cb_accent</item>
+        <item name="colorPrimaryVariant">@color/cb_accent_dark</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/cb_accent</item>
+        <item name="android:statusBarColor">@color/cb_accent_dark</item>
+    </style>
+</resources>

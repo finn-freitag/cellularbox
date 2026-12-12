@@ -1,0 +1,212 @@
+package com.finnfreitag.cellularbox.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.finnfreitag.cellularbox.GatewayState
+import com.finnfreitag.cellularbox.MainActivity
+import com.finnfreitag.cellularbox.R
+import com.finnfreitag.cellularbox.config.Prefs
+import com.finnfreitag.cellularbox.net.DashboardClient
+import com.finnfreitag.cellularbox.net.TlsCompat
+import com.finnfreitag.cellularbox.telephony.MmsObserver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+class GatewayService : Service(), GatewayState.Listener {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var client: DashboardClient? = null
+    private var mmsObserver: MmsObserver? = null
+
+    private val connectivityReceiver = object : BroadcastReceiver() {
+        @Suppress("DEPRECATION")
+        override fun onReceive(context: Context, intent: Intent?) {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetworkInfo
+            if (active?.isConnected == true) {
+                client?.onNetworkAvailable()
+                client?.flushOfflineQueue()
+                mmsObserver?.sweepNow()
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+        startInForeground("Starting CellularBox…")
+
+        val http = TlsCompat.buildHttpClient(this)
+        val dashClient = DashboardClient(this, serviceScope, http)
+        client = dashClient
+
+        val obs = MmsObserver(this, serviceScope, http)
+        obs.register()
+        mmsObserver = obs
+
+        GatewayState.addListener(this)
+
+        @Suppress("DEPRECATION")
+        registerReceiver(connectivityReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+
+        dashClient.start()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                Prefs(this).serviceEnabled = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_FLUSH -> {
+                client?.flushOfflineQueue()
+            }
+
+            ACTION_SWEEP_MMS -> {
+                serviceScope.launch {
+                    for (waitMs in listOf(2_500L, 8_000L, 20_000L)) {
+                        delay(waitMs)
+                        mmsObserver?.sweepNow()
+                    }
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        GatewayState.removeListener(this)
+        try {
+            unregisterReceiver(connectivityReceiver)
+        } catch (_: Exception) {
+        }
+        mmsObserver?.unregister()
+        client?.stop()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStateChanged(status: GatewayState.Status, detail: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(NOTIF_ID, buildNotification(detail))
+    }
+
+    override fun onLogUpdated(logText: String) = Unit
+
+    private fun startInForeground(text: String) {
+        val notif = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "CellularBox Gateway",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Persistent connection to your CellularBox dashboard"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val openPi = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            openFlags
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_cellularbox)
+            .setContentTitle("CellularBox Gateway")
+            .setContentText(statusText)
+            .setContentIntent(openPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "cellularbox_gateway"
+        private const val NOTIF_ID = 1001
+
+        const val ACTION_START = "com.finnfreitag.cellularbox.START"
+        const val ACTION_STOP = "com.finnfreitag.cellularbox.STOP"
+        const val ACTION_FLUSH = "com.finnfreitag.cellularbox.FLUSH"
+        const val ACTION_SWEEP_MMS = "com.finnfreitag.cellularbox.SWEEP_MMS"
+
+        fun start(context: Context) {
+            val intent = Intent(context, GatewayService::class.java).apply {
+                action = ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, GatewayService::class.java))
+            GatewayState.setStatus(GatewayState.Status.STOPPED, "Stopped")
+        }
+
+        fun nudgeFlush(context: Context) {
+            if (!Prefs(context).serviceEnabled) return
+            val intent = Intent(context, GatewayService::class.java).apply {
+                action = ACTION_FLUSH
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun nudgeMmsSweep(context: Context) {
+            if (!Prefs(context).serviceEnabled) return
+            val intent = Intent(context, GatewayService::class.java).apply {
+                action = ACTION_SWEEP_MMS
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+}

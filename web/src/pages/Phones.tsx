@@ -1,0 +1,471 @@
+import { useState, type FormEvent } from 'react'
+import {
+  Battery,
+  Coins,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Settings2,
+  Signal,
+  Smartphone,
+  Trash2,
+} from 'lucide-react'
+import { apiFetch, APIError } from '../api/client'
+import type { Phone } from '../api/types'
+import { Dialog } from '../components/Dialog'
+import { CopyField, formatTime } from '../components/ui'
+
+interface PhonesProps {
+  phones: Phone[]
+  onRefresh: () => void
+  onToast: (msg: string, err?: boolean) => void
+}
+
+export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
+  const [createOpen, setCreateOpen] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [newUssd, setNewUssd] = useState('*100#')
+  const [creating, setCreating] = useState(false)
+
+  const [issuedToken, setIssuedToken] = useState<{ name: string; token: string } | null>(null)
+  const [editPhone, setEditPhone] = useState<Phone | null>(null)
+  const [ussdLoadingId, setUssdLoadingId] = useState<string | null>(null)
+
+  // Edit form state
+  const [eName, setEName] = useState('')
+  const [eNumberOverride, setENumberOverride] = useState('')
+  const [eUssdCode, setEUssdCode] = useState('')
+  const [eUssdRegex, setEUssdRegex] = useState('')
+  const [eUssdInterval, setEUssdInterval] = useState(0)
+  const [savingEdit, setSavingEdit] = useState(false)
+
+  const openEdit = (p: Phone) => {
+    setEditPhone(p)
+    setEName(p.name)
+    setENumberOverride(p.number_override)
+    setEUssdCode(p.ussd_code)
+    setEUssdRegex(p.ussd_regex)
+    setEUssdInterval(p.ussd_interval_min)
+  }
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault()
+    setCreating(true)
+    try {
+      const res = await apiFetch<{ phone: Phone; token: string }>('/api/ui/phones', {
+        method: 'POST',
+        body: JSON.stringify({ name: newName || 'Android Phone', ussd_code: newUssd }),
+      })
+      setCreateOpen(false)
+      setNewName('')
+      setIssuedToken({ name: res.phone.name, token: res.token })
+      onRefresh()
+      onToast(`Created phone token for ${res.phone.name}`)
+    } catch (err) {
+      onToast(err instanceof APIError ? err.message : 'Failed to create phone token', true)
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!editPhone) return
+    setSavingEdit(true)
+    try {
+      await apiFetch(`/api/ui/phones/${editPhone.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: eName,
+          number_override: eNumberOverride,
+          ussd_code: eUssdCode,
+          ussd_regex: eUssdRegex,
+          ussd_interval_min: Number(eUssdInterval) || 0,
+        }),
+      })
+      setEditPhone(null)
+      onRefresh()
+      onToast('Saved phone & USSD settings')
+    } catch (err) {
+      onToast(err instanceof APIError ? err.message : 'Failed to update phone', true)
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleRotateToken = async (p: Phone) => {
+    if (!window.confirm(`Rotate access token for "${p.name}"? The phone will need the new token to reconnect.`)) {
+      return
+    }
+    try {
+      const res = await apiFetch<{ token: string }>(`/api/ui/phones/${p.id}/rotate-token`, { method: 'POST' })
+      setIssuedToken({ name: p.name, token: res.token })
+      onRefresh()
+      onToast('Rotated phone access token')
+    } catch (err) {
+      onToast(err instanceof APIError ? err.message : 'Failed to rotate token', true)
+    }
+  }
+
+  const handleDelete = async (p: Phone) => {
+    if (!window.confirm(`Remove phone "${p.name}" and all its stored messages?`)) return
+    try {
+      await apiFetch(`/api/ui/phones/${p.id}`, { method: 'DELETE' })
+      onRefresh()
+      onToast(`Removed ${p.name}`)
+    } catch (err) {
+      onToast(err instanceof APIError ? err.message : 'Failed to delete phone', true)
+    }
+  }
+
+  const handleTriggerUssd = async (p: Phone) => {
+    if (!p.ussd_code) {
+      openEdit(p)
+      onToast('Configure your carrier USSD balance code (e.g. *100#) first', true)
+      return
+    }
+    setUssdLoadingId(p.id)
+    try {
+      const res = await apiFetch<{ result: { raw: string; amount: string; currency: string; error?: string } }>(
+        `/api/ui/phones/${p.id}/ussd`,
+        { method: 'POST', body: JSON.stringify({}) },
+      )
+      onRefresh()
+      if (res.result.error) {
+        onToast(`USSD error: ${res.result.error}`, true)
+      } else {
+        onToast(
+          res.result.amount
+            ? `Balance updated: ${res.result.amount} ${res.result.currency}`.trim()
+            : `USSD response received`,
+        )
+      }
+    } catch (err) {
+      onToast(err instanceof APIError ? err.message : 'USSD check failed', true)
+    } finally {
+      setUssdLoadingId(null)
+    }
+  }
+
+  const dashboardUrl = window.location.origin
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div className="page-head-text">
+          <h1>Phones &amp; SIM Balance</h1>
+          <p className="muted">
+            Generate unlimited Phone Access Tokens, pair Android 6.0+ phones, and monitor SIM prepaid balance via USSD.
+          </p>
+        </div>
+        <div className="page-actions">
+          <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <Plus size={16} />
+            New Phone Token
+          </button>
+        </div>
+      </div>
+
+      {phones.length === 0 ? (
+        <div className="card empty">
+          <div className="empty-icon">
+            <Smartphone size={22} />
+          </div>
+          <h2>No Phone Access Tokens yet</h2>
+          <p className="muted" style={{ maxWidth: 460 }}>
+            Create a Phone Access Token, install the CellularBox app on any Android 6.0+ device, and enter the dashboard URL + token.
+          </p>
+          <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+            <Plus size={16} />
+            Generate First Phone Token
+          </button>
+        </div>
+      ) : (
+        <div className="grid-cards">
+          {phones.map((p) => (
+            <div key={p.id} className="card">
+              <div className="between wrap">
+                <div className="row gap-sm">
+                  <span className={p.online ? 'badge badge-ok' : 'badge badge-neutral'}>
+                    <span className="dot" />
+                    {p.online ? 'Online' : 'Offline'}
+                  </span>
+                  <h2>{p.name}</h2>
+                </div>
+                <div className="row gap-xs">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Phone & USSD settings"
+                    aria-label="Phone and USSD settings"
+                    onClick={() => openEdit(p)}
+                  >
+                    <Settings2 size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Rotate access token"
+                    aria-label="Rotate access token"
+                    onClick={() => handleRotateToken(p)}
+                  >
+                    <KeyRound size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn icon-danger"
+                    title="Delete phone"
+                    aria-label="Delete phone"
+                    onClick={() => handleDelete(p)}
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="stack-sm small">
+                <div className="between">
+                  <span className="muted">Phone Number</span>
+                  <span className="mono strong">{p.phone_number || 'Waiting for phone…'}</span>
+                </div>
+                <div className="between">
+                  <span className="muted">Carrier / SIM</span>
+                  <span>
+                    {p.carrier || '—'} {p.sim_slot > 0 ? `(SIM ${p.sim_slot + 1})` : ''}
+                  </span>
+                </div>
+                <div className="between">
+                  <span className="muted">Device</span>
+                  <span>
+                    {[p.device_model, p.android_version && `Android ${p.android_version}`].filter(Boolean).join(' · ') || 'Not connected yet'}
+                  </span>
+                </div>
+                <div className="between">
+                  <span className="muted">Telemetry</span>
+                  <span className="row gap-sm">
+                    {p.battery_pct >= 0 && (
+                      <span className="row gap-xs">
+                        <Battery size={14} /> {p.battery_pct}%
+                      </span>
+                    )}
+                    {p.signal_dbm !== 0 && (
+                      <span className="row gap-xs">
+                        <Signal size={14} /> {p.signal_dbm} dBm
+                      </span>
+                    )}
+                    {p.battery_pct < 0 && p.signal_dbm === 0 && '—'}
+                  </span>
+                </div>
+                <div className="between">
+                  <span className="muted">Token / Last seen</span>
+                  <span className="mono muted">
+                    {p.token_prefix}… · {formatTime(p.last_seen_at)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="balance-box">
+                <div className="between">
+                  <span className="row gap-xs muted small strong">
+                    <Coins size={14} /> SIM Prepaid Balance {p.ussd_code ? `(${p.ussd_code})` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!p.online || ussdLoadingId === p.id}
+                    onClick={() => handleTriggerUssd(p)}
+                  >
+                    <RefreshCw size={13} />
+                    {ussdLoadingId === p.id ? 'Checking…' : 'Check USSD'}
+                  </button>
+                </div>
+                <div className="balance-value">
+                  {p.balance_amount
+                    ? `${p.balance_amount} ${p.balance_currency}`.trim()
+                    : p.ussd_code
+                      ? 'Not queried yet'
+                      : 'USSD code not configured'}
+                </div>
+                {p.balance_raw && (
+                  <div className="muted small" style={{ whiteSpace: 'pre-wrap' }}>
+                    {p.balance_raw}
+                  </div>
+                )}
+                {p.last_ussd_error && <div className="text-error small">{p.last_ussd_error}</div>}
+                {p.balance_updated_at && (
+                  <div className="muted small">Updated {formatTime(p.balance_updated_at)}</div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Create Phone Token Dialog */}
+      <Dialog open={createOpen} title="Generate Phone Access Token" onClose={() => setCreateOpen(false)}>
+        <form onSubmit={handleCreate}>
+          <div className="modal-body">
+            <div className="field">
+              <label className="field-label" htmlFor="phone-name">
+                Phone label
+              </label>
+              <input
+                id="phone-name"
+                type="text"
+                placeholder="e.g. Old Nexus 5X (Prepaid SIM)"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                required
+                autoFocus
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="phone-ussd">
+                Prepaid balance USSD code (optional)
+              </label>
+              <input
+                id="phone-ussd"
+                type="text"
+                placeholder="*100# or *101#"
+                value={newUssd}
+                onChange={(e) => setNewUssd(e.target.value)}
+              />
+              <span className="field-hint">
+                Common codes: Telekom / Vodafone / Congstar <code>*100#</code>, O2 / Aldi Talk <code>*101#</code>. You can change this anytime.
+              </span>
+            </div>
+          </div>
+          <div className="modal-foot">
+            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={creating}>
+              {creating ? 'Generating…' : 'Generate Token'}
+            </button>
+          </div>
+        </form>
+      </Dialog>
+
+      {/* One-time Issued Token Dialog */}
+      <Dialog
+        open={issuedToken !== null}
+        title="Pair Your Android Phone"
+        closedBy="closerequest"
+        onClose={() => setIssuedToken(null)}
+      >
+        {issuedToken && (
+          <>
+            <div className="modal-body">
+              <div className="alert alert-ok">
+                Enter these two values into the <strong>CellularBox</strong> Android app on <strong>{issuedToken.name}</strong>. The token is shown only once.
+              </div>
+              <div className="field">
+                <span className="field-label">1. Dashboard URL</span>
+                <CopyField value={dashboardUrl} label="Dashboard URL" />
+              </div>
+              <div className="field">
+                <span className="field-label">2. Phone Access Token</span>
+                <CopyField value={issuedToken.token} label="Phone Access Token" />
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn btn-primary" onClick={() => setIssuedToken(null)}>
+                Done
+              </button>
+            </div>
+          </>
+        )}
+      </Dialog>
+
+      {/* Edit Phone & USSD Settings Dialog */}
+      <Dialog open={editPhone !== null} title="Phone & USSD Balance Settings" onClose={() => setEditPhone(null)}>
+        {editPhone && (
+          <form onSubmit={handleSaveEdit}>
+            <div className="modal-body">
+              <div className="field">
+                <label className="field-label" htmlFor="edit-phone-name">
+                  Phone label
+                </label>
+                <input
+                  id="edit-phone-name"
+                  type="text"
+                  value={eName}
+                  onChange={(e) => setEName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="edit-phone-override">
+                  Phone number override (optional)
+                </label>
+                <input
+                  id="edit-phone-override"
+                  type="tel"
+                  placeholder={editPhone.reported_number || '+4915123456789'}
+                  value={eNumberOverride}
+                  onChange={(e) => setENumberOverride(e.target.value)}
+                />
+                <span className="field-hint">
+                  Reported by SIM: <code>{editPhone.reported_number || 'none'}</code>. Set an override if the SIM card does not store its own number.
+                </span>
+              </div>
+              <div className="grid-2">
+                <div className="field">
+                  <label className="field-label" htmlFor="edit-ussd-code">
+                    Prepaid USSD code
+                  </label>
+                  <input
+                    id="edit-ussd-code"
+                    type="text"
+                    placeholder="*100#"
+                    value={eUssdCode}
+                    onChange={(e) => setEUssdCode(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="edit-ussd-interval">
+                    Auto-refresh interval (minutes)
+                  </label>
+                  <input
+                    id="edit-ussd-interval"
+                    type="number"
+                    min={0}
+                    max={10080}
+                    value={eUssdInterval}
+                    onChange={(e) => setEUssdInterval(Number(e.target.value))}
+                  />
+                  <span className="field-hint">0 = manual only (e.g. 360 = every 6h).</span>
+                </div>
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="edit-ussd-regex">
+                  Custom balance parser regex (optional)
+                </label>
+                <input
+                  id="edit-ussd-regex"
+                  type="text"
+                  className="mono"
+                  placeholder="Leave empty for automatic EUR/USD/CHF/GBP detection"
+                  value={eUssdRegex}
+                  onChange={(e) => setEUssdRegex(e.target.value)}
+                />
+                <span className="field-hint">
+                  Optional Go regex with capture groups <code>$1</code> (amount) and <code>$2</code> (currency), e.g.{' '}
+                  <code>Guthaben:\s*([0-9.,]+)\s*(EUR)</code>.
+                </span>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn" onClick={() => setEditPhone(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={savingEdit}>
+                {savingEdit ? 'Saving…' : 'Save Settings'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Dialog>
+    </div>
+  )
+}

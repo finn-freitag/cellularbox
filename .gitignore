@@ -1,0 +1,28 @@
+# Go binaries & test outputs
+/cellularbox
+*.test
+*.out
+coverage.txt
+
+# Local data directory
+/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+
+# Web build (embedded build artifacts generated at build time)
+/web/node_modules/
+/web/dist/
+/internal/webui/dist/*
+!/internal/webui/dist/.gitkeep
+
+# Android build outputs
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
+*.iml
+*.jks
+*.keystore

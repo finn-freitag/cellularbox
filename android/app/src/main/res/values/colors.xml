@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cb_accent">#0F766E</color>
+    <color name="cb_accent_dark">#0B5852</color>
+    <color name="cb_accent_light">#5EEAD4</color>
+    <color name="cb_bg">#F4F6F6</color>
+    <color name="cb_surface">#FFFFFF</color>
+    <color name="cb_text">#15201F</color>
+    <color name="cb_muted">#56635F</color>
+    <color name="cb_ok">#16803D</color>
+    <color name="cb_warn">#9A5B00</color>
+    <color name="cb_error">#C42F2F</color>
+</resources>

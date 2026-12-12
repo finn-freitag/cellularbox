@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CellularBox</string>
+    <string name="ussd_service_label">CellularBox USSD Balance Reader</string>
+    <string name="ussd_service_description">Reads and auto-dismisses carrier USSD balance popup dialogs on Android 6.0 and 7.x when CellularBox queries your prepaid SIM balance.</string>
+</resources>

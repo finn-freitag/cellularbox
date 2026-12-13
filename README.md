@@ -88,7 +88,8 @@ curl "https://sms.example.com/api/v1/messages/incoming?limit=20&since_seq=0" \
 | `CELLULARBOX_LISTEN` | `:8080` | HTTP listen address inside container |
 | `CELLULARBOX_DATA_DIR` | `/data` | Persistent directory for `cellularbox.db` and `media/` |
 | `CELLULARBOX_PUBLIC_URL` | *(empty)* | External base URL (e.g. `https://sms.example.com`) |
-| `CELLULARBOX_TRUST_PROXY` | `false` (`true` in compose) | Trust `X-Forwarded-For` / `X-Forwarded-Proto` headers |
+| `CELLULARBOX_TRUST_PROXY` | `false` (`true` in compose) | Trust `X-Forwarded-For` / `X-Forwarded-Proto` headers (only enable behind a reverse proxy; the right-most `X-Forwarded-For` entry is used) |
+| `CELLULARBOX_WEBHOOK_ALLOW_PRIVATE` | `false` | Allow webhook URLs that resolve to loopback/LAN/private addresses. Off by default to prevent SSRF; enable only if every user of the instance is trusted (e.g. webhooks to a LAN n8n/Home Assistant) |
 | `CELLULARBOX_MAX_ATTACHMENT_MB` | `15` | Maximum MMS attachment size (`1..100` MB) |
 | `CELLULARBOX_ALLOW_REGISTRATION` | *(unset)* | Optional boot override (`true`/`false`) for public signup |
 | `CELLULARBOX_ADMIN_EMAIL` | *(empty)* | Optional non-interactive bootstrap admin email |

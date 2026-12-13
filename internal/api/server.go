@@ -265,9 +265,11 @@ func extractBearerOrHeader(r *http.Request, altHeader string) string {
 
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxyHeader {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			if ip := strings.TrimSpace(parts[0]); ip != "" {
+		// Use the right-most entry: it is the address the trusted reverse proxy saw.
+		// Left-most entries are client-controlled and trivially spoofable.
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			parts := strings.Split(xff[len(xff)-1], ",")
+			if ip := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(ip) != nil {
 				return ip
 			}
 		}
@@ -306,8 +308,15 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
+// maxJSONBody caps ordinary JSON request bodies (auth, settings, keys, webhooks).
+const maxJSONBody = 1 << 20 // 1 MiB
+
 func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 32*1024*1024))
+	return decodeJSONLimit(r, dst, maxJSONBody)
+}
+
+func decodeJSONLimit(r *http.Request, dst any, limit int64) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -365,18 +374,53 @@ func (s *Server) serveAttachmentFile(w http.ResponseWriter, r *http.Request, att
 	}
 	defer f.Close()
 
-	ct := att.ContentType
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
+	ct, inline := safeAttachmentContentType(att.ContentType)
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	// Attachments are attacker-controlled (anyone can send an MMS to a gateway phone).
+	// Lock them into a sandboxed, script-less document so they can never run on our origin.
+	h.Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	dispType := "attachment"
-	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "video/") || ct == "text/plain" {
+	if inline {
 		dispType = "inline"
 	}
-	w.Header().Set("Content-Disposition", mime.FormatMediaType(dispType, map[string]string{"filename": att.Filename}))
+	h.Set("Content-Disposition", mime.FormatMediaType(dispType, map[string]string{"filename": att.Filename}))
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeContent(w, r, att.Filename, time.Time{}, f)
+}
+
+// inlineSafeTypes lists media types that browsers render without executing scripts.
+// Notably excludes image/svg+xml, text/html, application/xhtml+xml and similar active content.
+var inlineSafeTypes = map[string]bool{
+	"image/png": true, "image/jpeg": true, "image/jpg": true, "image/gif": true,
+	"image/webp": true, "image/bmp": true, "image/avif": true, "image/heic": true, "image/heif": true,
+	"audio/amr": true, "audio/mpeg": true, "audio/mp4": true, "audio/aac": true, "audio/ogg": true,
+	"audio/wav": true, "audio/x-wav": true, "audio/3gpp": true,
+	"video/mp4": true, "video/3gpp": true, "video/webm": true, "video/quicktime": true,
+	"text/plain": true,
+}
+
+// safeAttachmentContentType normalizes a stored (untrusted) content type and reports
+// whether it may be displayed inline. Unknown or active types are served as downloads.
+func safeAttachmentContentType(raw string) (string, bool) {
+	mt, params, err := mime.ParseMediaType(strings.TrimSpace(raw))
+	if err != nil || mt == "" {
+		return "application/octet-stream", false
+	}
+	mt = strings.ToLower(mt)
+	if !inlineSafeTypes[mt] {
+		return "application/octet-stream", false
+	}
+	if mt == "text/plain" {
+		cs := params["charset"]
+		if cs == "" {
+			cs = "utf-8"
+		}
+		return mime.FormatMediaType(mt, map[string]string{"charset": cs}), true
+	}
+	return mt, true
 }
 
 type loginLimiter struct {
@@ -392,11 +436,23 @@ func (l *loginLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := time.Now().Add(-1 * time.Minute)
+	// Periodically drop stale entries so the map cannot grow without bound.
+	if len(l.failures) > 1024 {
+		for k, ts := range l.failures {
+			if len(ts) == 0 || !ts[len(ts)-1].After(cutoff) {
+				delete(l.failures, k)
+			}
+		}
+	}
 	kept := l.failures[ip][:0]
 	for _, t := range l.failures[ip] {
 		if t.After(cutoff) {
 			kept = append(kept, t)
 		}
+	}
+	if len(kept) == 0 {
+		delete(l.failures, ip)
+		return true
 	}
 	l.failures[ip] = kept
 	return len(kept) < 12

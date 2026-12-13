@@ -21,6 +21,8 @@ type Config struct {
 	MaxAttachmentMB  int64
 	SessionTTLHours  int
 	TrustProxyHeader bool
+	// WebhookAllowPrivate allows webhook URLs that resolve to loopback/LAN/private IPs.
+	WebhookAllowPrivate bool
 }
 
 // FromEnv loads dashboard configuration from environment variables with sensible defaults.
@@ -66,18 +68,28 @@ func FromEnv() (Config, error) {
 		}
 	}
 
+	webhookAllowPrivate := false
+	if v := strings.TrimSpace(os.Getenv("CELLULARBOX_WEBHOOK_ALLOW_PRIVATE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid CELLULARBOX_WEBHOOK_ALLOW_PRIVATE %q", v)
+		}
+		webhookAllowPrivate = b
+	}
+
 	return Config{
-		ListenAddr:       listen,
-		DataDir:          dataDir,
-		DBPath:           dbPath,
-		MediaDir:         mediaDir,
-		PublicURL:        publicURL,
-		AdminEmail:       strings.TrimSpace(os.Getenv("CELLULARBOX_ADMIN_EMAIL")),
-		AdminPassword:    os.Getenv("CELLULARBOX_ADMIN_PASSWORD"),
-		AllowSignupInit:  allowSignup,
-		MaxAttachmentMB:  maxMB,
-		SessionTTLHours:  sessHours,
-		TrustProxyHeader: trustProxy,
+		ListenAddr:          listen,
+		DataDir:             dataDir,
+		DBPath:              dbPath,
+		MediaDir:            mediaDir,
+		PublicURL:           publicURL,
+		AdminEmail:          strings.TrimSpace(os.Getenv("CELLULARBOX_ADMIN_EMAIL")),
+		AdminPassword:       os.Getenv("CELLULARBOX_ADMIN_PASSWORD"),
+		AllowSignupInit:     allowSignup,
+		MaxAttachmentMB:     maxMB,
+		SessionTTLHours:     sessHours,
+		TrustProxyHeader:    trustProxy,
+		WebhookAllowPrivate: webhookAllowPrivate,
 	}, nil
 }
 

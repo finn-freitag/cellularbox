@@ -75,7 +75,9 @@ func (s *Server) parseSendRequest(r *http.Request) (parsedSendReq, error) {
 			}
 		}
 	} else {
-		if err := decodeJSON(r, &req); err != nil {
+		// base64 inflates attachments by ~4/3; allow that plus some headroom for text fields.
+		jsonLimit := (s.cfg.MaxAttachmentMB*1024*1024)*4/3 + 2*1024*1024
+		if err := decodeJSONLimit(r, &req, jsonLimit); err != nil {
 			return req, fmt.Errorf("invalid JSON body: %w", err)
 		}
 		req.To = strings.TrimSpace(req.To)
@@ -90,6 +92,13 @@ func (s *Server) parseSendRequest(r *http.Request) (parsedSendReq, error) {
 			}
 			req.Attachments[i].rawBytes = raw
 		}
+	}
+	var total int64
+	for _, a := range req.Attachments {
+		total += int64(len(a.rawBytes))
+	}
+	if total > s.cfg.MaxAttachmentMB*1024*1024 {
+		return req, fmt.Errorf("attachments exceed maximum total size of %d MB", s.cfg.MaxAttachmentMB)
 	}
 
 	if qWait := r.URL.Query().Get("wait"); qWait != "" {

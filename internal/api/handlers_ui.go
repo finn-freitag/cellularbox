@@ -85,15 +85,15 @@ func (s *Server) handleUIOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"phones_total":      len(phones),
-		"phones_online":     onlineCount,
-		"api_keys_total":    len(keys),
-		"webhooks_total":    len(hooks),
-		"inbound_24h":       in24,
-		"outbound_24h":      out24,
-		"mms_24h":           mms24,
-		"phones":            phones,
-		"recent_messages":   recent,
+		"phones_total":    len(phones),
+		"phones_online":   onlineCount,
+		"api_keys_total":  len(keys),
+		"webhooks_total":  len(hooks),
+		"inbound_24h":     in24,
+		"outbound_24h":    out24,
+		"mms_24h":         mms24,
+		"phones":          phones,
+		"recent_messages": recent,
 	})
 }
 
@@ -117,6 +117,10 @@ func (s *Server) handleUICreatePhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
+	if c := strings.TrimSpace(req.USSDCode); c != "" && !validUSSDCode(c) {
+		writeErr(w, http.StatusBadRequest, "invalid_ussd_code", "USSD code may only contain digits, * and # (e.g. *100#)")
+		return
+	}
 	p, token, err := s.store.CreatePhone(r.Context(), u.ID, req.Name, req.USSDCode)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", "failed to create phone token")
@@ -134,6 +138,10 @@ func (s *Server) handleUIUpdatePhone(w http.ResponseWriter, r *http.Request) {
 	var req store.PhoneSettingsUpdate
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if c := strings.TrimSpace(req.USSDCode); c != "" && !validUSSDCode(c) {
+		writeErr(w, http.StatusBadRequest, "invalid_ussd_code", "USSD code may only contain digits, * and # (e.g. *100#)")
 		return
 	}
 	if req.KeepaliveEnabled && strings.TrimSpace(req.KeepaliveTo) == "" {
@@ -185,6 +193,11 @@ func (s *Server) handleUITriggerUSSD(w http.ResponseWriter, r *http.Request) {
 		Code string `json:"code"`
 	}
 	_ = decodeJSON(r, &req)
+	req.Code = strings.TrimSpace(req.Code)
+	if req.Code != "" && !validUSSDCode(req.Code) {
+		writeErr(w, http.StatusBadRequest, "invalid_ussd_code", "USSD code may only contain digits, * and # (e.g. *100#)")
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
@@ -237,7 +250,7 @@ func (s *Server) handleUITriggerKeepalive(w http.ResponseWriter, r *http.Request
 func (s *Server) handleUIDeletePhone(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	phoneID := r.PathValue("id")
-	s.hub.DisconnectPhone(phoneID)
+	// Delete first (scoped to the owner) so users cannot disconnect phones they do not own.
 	if err := s.store.DeletePhone(r.Context(), u.ID, phoneID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "phone not found")
@@ -246,6 +259,7 @@ func (s *Server) handleUIDeletePhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db_error", "failed to delete phone")
 		return
 	}
+	s.hub.DisconnectPhone(phoneID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -530,6 +544,7 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot_delete_self", "you cannot delete your own account")
 		return
 	}
+	phones, _ := s.store.ListPhonesByUser(r.Context(), target)
 	if err := s.store.DeleteUser(r.Context(), target); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "user not found")
@@ -537,6 +552,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, "db_error", "failed to delete user")
 		return
+	}
+	// Drop live gateway connections of the deleted user's phones (their tokens are gone too).
+	for _, p := range phones {
+		s.hub.DisconnectPhone(p.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -553,6 +572,20 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	settings, _ := s.store.GetSettings(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
+}
+
+// validUSSDCode accepts short USSD/MMI strings made of digits, '*' and '#'.
+// This blocks injecting other dial strings or URI syntax into the phone's dialer.
+func validUSSDCode(code string) bool {
+	if len(code) < 2 || len(code) > 64 {
+		return false
+	}
+	for _, r := range code {
+		if !(r >= '0' && r <= '9') && r != '*' && r != '#' {
+			return false
+		}
+	}
+	return strings.ContainsAny(code, "*#")
 }
 
 func decorateAttachmentsUI(msgs []store.Message) []store.Message {

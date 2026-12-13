@@ -47,6 +47,7 @@ func TestFullEndToEndGateway(t *testing.T) {
 
 	ev := events.NewBroker()
 	wh := webhooks.NewDispatcher(st, ev, cfg.MediaDir, "")
+	wh.SetAllowPrivateTargets(true) // test receivers run on 127.0.0.1
 	wh.RetryDelays = []time.Duration{0}
 	defer wh.Close()
 
@@ -400,6 +401,7 @@ func TestPhoneKeepaliveLifecycle(t *testing.T) {
 
 	ev := events.NewBroker()
 	wh := webhooks.NewDispatcher(st, ev, cfg.MediaDir, "")
+	wh.SetAllowPrivateTargets(true) // test receivers run on 127.0.0.1
 	defer wh.Close()
 	hub := phonehub.NewHub(st, ev, wh)
 	defer hub.Close()

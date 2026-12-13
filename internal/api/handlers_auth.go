@@ -92,6 +92,8 @@ func (s *Server) handleUIRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many attempts, try again in a minute")
 		return
 	}
+	// Count every registration attempt so open registration cannot be used for mass sign-ups.
+	s.limiter.recordFailure(ip)
 
 	var req authReq
 	if err := decodeJSON(r, &req); err != nil {
@@ -136,6 +138,11 @@ func (s *Server) handleUILogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.store.GetUserByEmail(r.Context(), req.Email)
+	if err != nil {
+		// Burn the same Argon2id cost for unknown accounts so response timing
+		// does not reveal which email addresses are registered.
+		auth.VerifyPassword(req.Password, dummyPasswordHash)
+	}
 	if err != nil || !auth.VerifyPassword(req.Password, u.PasswordHash) {
 		s.limiter.recordFailure(ip)
 		writeErr(w, http.StatusUnauthorized, "invalid_credentials", "invalid email or password")
@@ -198,8 +205,22 @@ func (s *Server) handleUIChangePassword(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "db_error", "failed to update password")
 		return
 	}
+	// Sign out every other session (e.g. a stolen cookie) but keep the current one.
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		_ = s.store.DeleteOtherSessions(r.Context(), u.ID, auth.HashToken(c.Value))
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+
+// dummyPasswordHash is a valid Argon2id hash of a random throwaway password, used to
+// equalize login timing for unknown accounts.
+var dummyPasswordHash = func() string {
+	h, err := auth.HashPassword(auth.NewID("dummy-password"))
+	if err != nil {
+		panic(err)
+	}
+	return h
+}()
 
 func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, userID string) error {
 	plain, _, hash, err := auth.NewToken("cb_ses")

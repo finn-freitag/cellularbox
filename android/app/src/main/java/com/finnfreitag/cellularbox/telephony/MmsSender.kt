@@ -34,11 +34,13 @@ object MmsSender {
         try {
             val parts = ArrayList<MmsPduCodec.MmsPart>(attachments.size)
             for ((index, att) in attachments.withIndex()) {
-                val url = if (att.downloadUrl.startsWith("http://") || att.downloadUrl.startsWith("https://")) {
-                    att.downloadUrl
-                } else {
-                    prefs.dashboardUrl + att.downloadUrl
+                // Only ever fetch media from our own dashboard: the phone token is attached to
+                // this request, so absolute or protocol-relative URLs must never be followed.
+                val path = att.downloadUrl
+                if (!path.startsWith("/api/phone/media/") || path.contains("..") || path.contains("//")) {
+                    throw IllegalArgumentException("Refusing unexpected attachment URL")
                 }
+                val url = prefs.dashboardUrl + path
                 val req = Request.Builder()
                     .url(url)
                     .header("Authorization", "Bearer ${prefs.phoneToken}")

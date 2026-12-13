@@ -54,11 +54,11 @@ type WebhookEventPayload struct {
 }
 
 type Dispatcher struct {
-	store      *store.Store
-	events     *events.Broker
-	mediaDir   string
-	publicURL  string
-	httpClient *http.Client
+	store       *store.Store
+	events      *events.Broker
+	mediaDir    string
+	publicURL   string
+	httpClient  *http.Client
 	RetryDelays []time.Duration
 
 	wg     sync.WaitGroup
@@ -69,17 +69,21 @@ type Dispatcher struct {
 func NewDispatcher(st *store.Store, ev *events.Broker, mediaDir, publicURL string) *Dispatcher {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Dispatcher{
-		store:     st,
-		events:    ev,
-		mediaDir:  mediaDir,
-		publicURL: strings.TrimRight(publicURL, "/"),
-		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
-		},
+		store:       st,
+		events:      ev,
+		mediaDir:    mediaDir,
+		publicURL:   strings.TrimRight(publicURL, "/"),
+		httpClient:  newHTTPClient(false),
 		RetryDelays: []time.Duration{0, 2 * time.Second, 6 * time.Second, 15 * time.Second},
 		ctx:         ctx,
 		cancel:      cancel,
 	}
+}
+
+// SetAllowPrivateTargets permits webhook deliveries to loopback/LAN/private addresses.
+// Only enable this on instances where every user is trusted (CELLULARBOX_WEBHOOK_ALLOW_PRIVATE).
+func (d *Dispatcher) SetAllowPrivateTargets(allow bool) {
+	d.httpClient = newHTTPClient(allow)
 }
 
 func (d *Dispatcher) Close() {

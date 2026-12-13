@@ -64,6 +64,10 @@ func main() {
 
 	ev := events.NewBroker()
 	wh := webhooks.NewDispatcher(st, ev, cfg.MediaDir, cfg.PublicURL)
+	wh.SetAllowPrivateTargets(cfg.WebhookAllowPrivate)
+	if cfg.WebhookAllowPrivate {
+		slog.Warn("webhooks may target private/loopback addresses (CELLULARBOX_WEBHOOK_ALLOW_PRIVATE=true); only use this when all users are trusted")
+	}
 	defer wh.Close()
 
 	hub := phonehub.NewHub(st, ev, wh)

@@ -41,6 +41,17 @@ export interface Phone {
   balance_raw: string
   balance_updated_at: string
   last_ussd_error: string
+  keepalive_enabled: boolean
+  keepalive_interval_days: number
+  keepalive_to: string
+  keepalive_body: string
+  keepalive_reset_on_activity: boolean
+  keepalive_started_at: string
+  keepalive_last_sent_at: string
+  keepalive_next_at: string
+  keepalive_pending_msg_id?: string
+  last_keepalive_error: string
+  last_outbound_sent_at: string
   last_seen_at: string
   created_at: string
   online: boolean

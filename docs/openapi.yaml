@@ -72,6 +72,13 @@ components:
         balance_currency: { type: string }
         balance_raw: { type: string }
         balance_updated_at: { type: string }
+        keepalive_enabled: { type: boolean }
+        keepalive_interval_days: { type: integer }
+        keepalive_to: { type: string }
+        keepalive_body: { type: string }
+        keepalive_reset_on_activity: { type: boolean }
+        keepalive_last_sent_at: { type: string }
+        keepalive_next_at: { type: string }
 paths:
   /api/healthz:
     get:

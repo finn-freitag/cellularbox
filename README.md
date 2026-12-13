@@ -8,6 +8,7 @@ CellularBox pairs a single-container **web dashboard** on your VPS with a lightw
 - **Granular Application API Keys**: configure each key independently to send to **no numbers**, **specific numbers / prefixes** (`+49170*`), or **every number**, and to receive from **no senders**, **specific numbers / alphanumeric sender IDs** (`GitHub`, `DHL*`), or **any sender**.
 - **Polling + Signed Webhooks**: fetch latest incoming messages via `GET /api/v1/messages/incoming` (cursor-based `since_seq`) or push real-time `sms.received` / `mms.received` events signed with `X-CellularBox-Signature` (HMAC-SHA256) and automatic retries.
 - **SIM Prepaid Balance via USSD**: configure each phone's carrier USSD code (e.g. `*100#` or `*101#`), optional custom regex, and periodic refresh schedule. Uses silent `sendUssdRequest` on Android 8.0+ and `ACTION_CALL` + built-in Accessibility dialog reader on Android 6.0–7.1.
+- **Scheduled SIM Life-Sign SMS**: prevent carriers from deactivating idle prepaid SIM cards by scheduling an automatic keep-alive SMS individually per phone (default every 6 months / 180 days, optionally resetting automatically whenever regular outgoing SMS/MMS are sent, with automatic retry on failure and a manual **Send Now** button).
 - **Single self-contained container**: static Go binary + embedded React UI + pure-Go SQLite (`WAL` mode) in a non-root `distroless` image (`linux/amd64` and `linux/arm64`).
 
 ## Architecture

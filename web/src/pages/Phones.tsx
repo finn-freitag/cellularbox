@@ -2,9 +2,11 @@ import { useState, type FormEvent } from 'react'
 import {
   Battery,
   Coins,
+  HeartPulse,
   KeyRound,
   Plus,
   RefreshCw,
+  Send,
   Settings2,
   Signal,
   Smartphone,
@@ -30,6 +32,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
   const [issuedToken, setIssuedToken] = useState<{ name: string; token: string } | null>(null)
   const [editPhone, setEditPhone] = useState<Phone | null>(null)
   const [ussdLoadingId, setUssdLoadingId] = useState<string | null>(null)
+  const [keepaliveSendingId, setKeepaliveSendingId] = useState<string | null>(null)
 
   // Edit form state
   const [eName, setEName] = useState('')
@@ -37,6 +40,11 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
   const [eUssdCode, setEUssdCode] = useState('')
   const [eUssdRegex, setEUssdRegex] = useState('')
   const [eUssdInterval, setEUssdInterval] = useState(0)
+  const [eKaEnabled, setEKaEnabled] = useState(false)
+  const [eKaDays, setEKaDays] = useState(180)
+  const [eKaTo, setEKaTo] = useState('')
+  const [eKaBody, setEKaBody] = useState('CellularBox SIM life-sign')
+  const [eKaReset, setEKaReset] = useState(true)
   const [savingEdit, setSavingEdit] = useState(false)
 
   const openEdit = (p: Phone) => {
@@ -46,6 +54,11 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
     setEUssdCode(p.ussd_code)
     setEUssdRegex(p.ussd_regex)
     setEUssdInterval(p.ussd_interval_min)
+    setEKaEnabled(p.keepalive_enabled)
+    setEKaDays(p.keepalive_interval_days || 180)
+    setEKaTo(p.keepalive_to)
+    setEKaBody(p.keepalive_body || 'CellularBox SIM life-sign')
+    setEKaReset(p.keepalive_reset_on_activity)
   }
 
   const handleCreate = async (e: FormEvent) => {
@@ -81,11 +94,16 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
           ussd_code: eUssdCode,
           ussd_regex: eUssdRegex,
           ussd_interval_min: Number(eUssdInterval) || 0,
+          keepalive_enabled: eKaEnabled,
+          keepalive_interval_days: Number(eKaDays) || 180,
+          keepalive_to: eKaTo,
+          keepalive_body: eKaBody,
+          keepalive_reset_on_activity: eKaReset,
         }),
       })
       setEditPhone(null)
       onRefresh()
-      onToast('Saved phone & USSD settings')
+      onToast('Saved phone, USSD & life-sign settings')
     } catch (err) {
       onToast(err instanceof APIError ? err.message : 'Failed to update phone', true)
     } finally {
@@ -145,6 +163,33 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
     } finally {
       setUssdLoadingId(null)
     }
+  }
+
+  const handleTriggerKeepalive = async (p: Phone) => {
+    if (!p.keepalive_to) {
+      openEdit(p)
+      onToast('Set a life-sign SMS recipient phone number first', true)
+      return
+    }
+    setKeepaliveSendingId(p.id)
+    try {
+      await apiFetch(`/api/ui/phones/${p.id}/keepalive`, { method: 'POST' })
+      onRefresh()
+      onToast(`Life-sign SMS dispatched to ${p.keepalive_to}`)
+    } catch (err) {
+      onToast(err instanceof APIError ? err.message : 'Failed to send life-sign SMS', true)
+    } finally {
+      setKeepaliveSendingId(null)
+    }
+  }
+
+  const formatKeepaliveInterval = (days: number) => {
+    if (days === 180) return 'Every 6 months (180d)'
+    if (days === 90) return 'Every 3 months (90d)'
+    if (days === 30) return 'Every month (30d)'
+    if (days === 270) return 'Every 9 months (270d)'
+    if (days === 365) return 'Every year (365d)'
+    return `Every ${days} days`
   }
 
   const dashboardUrl = window.location.origin
@@ -296,6 +341,64 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                   <div className="muted small">Updated {formatTime(p.balance_updated_at)}</div>
                 )}
               </div>
+
+              <div className="balance-box">
+                <div className="between wrap">
+                  <span className="row gap-xs muted small strong">
+                    <HeartPulse size={14} /> SIM Life-Sign SMS
+                  </span>
+                  <div className="row gap-xs">
+                    {p.keepalive_enabled ? (
+                      <span className="badge badge-accent">
+                        {formatKeepaliveInterval(p.keepalive_interval_days)}
+                      </span>
+                    ) : (
+                      <span className="badge badge-neutral">Off</span>
+                    )}
+                    {p.keepalive_enabled && p.keepalive_to && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!p.online || keepaliveSendingId === p.id}
+                        onClick={() => handleTriggerKeepalive(p)}
+                      >
+                        <Send size={12} />
+                        {keepaliveSendingId === p.id ? 'Sending…' : 'Send Now'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {p.keepalive_enabled ? (
+                  <div className="stack-sm small">
+                    <div className="between">
+                      <span className="muted">Recipient</span>
+                      <span className="mono">{p.keepalive_to}</span>
+                    </div>
+                    <div className="between">
+                      <span className="muted">Next scheduled</span>
+                      <span className="strong">
+                        {p.keepalive_pending_msg_id ? 'Sending now…' : formatTime(p.keepalive_next_at)}
+                      </span>
+                    </div>
+                    {p.keepalive_last_sent_at && (
+                      <div className="between">
+                        <span className="muted">Last life-sign sent</span>
+                        <span className="muted">{formatTime(p.keepalive_last_sent_at)}</span>
+                      </div>
+                    )}
+                    {p.last_keepalive_error && (
+                      <div className="text-error small">Last attempt failed: {p.last_keepalive_error} (retrying automatically)</div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="between small muted">
+                    <span>Prevents carrier SIM deactivation due to inactivity.</span>
+                    <button type="button" className="btn btn-sm" onClick={() => openEdit(p)}>
+                      Configure
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           ))}
         </div>
@@ -377,38 +480,41 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
         )}
       </Dialog>
 
-      {/* Edit Phone & USSD Settings Dialog */}
-      <Dialog open={editPhone !== null} title="Phone & USSD Balance Settings" onClose={() => setEditPhone(null)}>
+      {/* Edit Phone, USSD & Life-Sign Settings Dialog */}
+      <Dialog open={editPhone !== null} wide title="Phone, USSD & Life-Sign Settings" onClose={() => setEditPhone(null)}>
         {editPhone && (
           <form onSubmit={handleSaveEdit}>
             <div className="modal-body">
-              <div className="field">
-                <label className="field-label" htmlFor="edit-phone-name">
-                  Phone label
-                </label>
-                <input
-                  id="edit-phone-name"
-                  type="text"
-                  value={eName}
-                  onChange={(e) => setEName(e.target.value)}
-                  required
-                />
+              <div className="grid-2">
+                <div className="field">
+                  <label className="field-label" htmlFor="edit-phone-name">
+                    Phone label
+                  </label>
+                  <input
+                    id="edit-phone-name"
+                    type="text"
+                    value={eName}
+                    onChange={(e) => setEName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="edit-phone-override">
+                    Phone number override (optional)
+                  </label>
+                  <input
+                    id="edit-phone-override"
+                    type="tel"
+                    placeholder={editPhone.reported_number || '+4915123456789'}
+                    value={eNumberOverride}
+                    onChange={(e) => setENumberOverride(e.target.value)}
+                  />
+                  <span className="field-hint">
+                    SIM reported: <code>{editPhone.reported_number || 'none'}</code>.
+                  </span>
+                </div>
               </div>
-              <div className="field">
-                <label className="field-label" htmlFor="edit-phone-override">
-                  Phone number override (optional)
-                </label>
-                <input
-                  id="edit-phone-override"
-                  type="tel"
-                  placeholder={editPhone.reported_number || '+4915123456789'}
-                  value={eNumberOverride}
-                  onChange={(e) => setENumberOverride(e.target.value)}
-                />
-                <span className="field-hint">
-                  Reported by SIM: <code>{editPhone.reported_number || 'none'}</code>. Set an override if the SIM card does not store its own number.
-                </span>
-              </div>
+
               <div className="grid-2">
                 <div className="field">
                   <label className="field-label" htmlFor="edit-ussd-code">
@@ -424,7 +530,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                 </div>
                 <div className="field">
                   <label className="field-label" htmlFor="edit-ussd-interval">
-                    Auto-refresh interval (minutes)
+                    USSD auto-refresh (minutes)
                   </label>
                   <input
                     id="edit-ussd-interval"
@@ -439,7 +545,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
               </div>
               <div className="field">
                 <label className="field-label" htmlFor="edit-ussd-regex">
-                  Custom balance parser regex (optional)
+                  Custom USSD balance parser regex (optional)
                 </label>
                 <input
                   id="edit-ussd-regex"
@@ -453,6 +559,103 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                   Optional Go regex with capture groups <code>$1</code> (amount) and <code>$2</code> (currency), e.g.{' '}
                   <code>Guthaben:\s*([0-9.,]+)\s*(EUR)</code>.
                 </span>
+              </div>
+
+              <div className="balance-box">
+                <div className="between">
+                  <span className="row gap-xs strong">
+                    <HeartPulse size={15} /> Scheduled SIM Life-Sign SMS (Anti-Deactivation)
+                  </span>
+                  <label className="row gap-xs small">
+                    <input
+                      type="checkbox"
+                      checked={eKaEnabled}
+                      onChange={(e) => setEKaEnabled(e.target.checked)}
+                    />
+                    <span className="strong">Enable</span>
+                  </label>
+                </div>
+                <p className="muted small">
+                  Automatically sends a periodic outbound SMS from this SIM so your carrier does not deactivate it for inactivity.
+                </p>
+
+                {eKaEnabled && (
+                  <div className="stack-sm">
+                    <div className="grid-2">
+                      <div className="field">
+                        <label className="field-label" htmlFor="edit-ka-to">
+                          Recipient phone number
+                        </label>
+                        <input
+                          id="edit-ka-to"
+                          type="tel"
+                          placeholder="+491701234567"
+                          value={eKaTo}
+                          onChange={(e) => setEKaTo(e.target.value)}
+                          required={eKaEnabled}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label" htmlFor="edit-ka-days">
+                          Interval (days)
+                        </label>
+                        <div className="row gap-xs">
+                          <input
+                            id="edit-ka-days"
+                            type="number"
+                            min={1}
+                            max={3650}
+                            value={eKaDays}
+                            onChange={(e) => setEKaDays(Number(e.target.value))}
+                            required={eKaEnabled}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="Every 6 months (180 days)"
+                            onClick={() => setEKaDays(180)}
+                          >
+                            6 mo
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="Every 3 months (90 days)"
+                            onClick={() => setEKaDays(90)}
+                          >
+                            3 mo
+                          </button>
+                        </div>
+                        <span className="field-hint">Default: 180 days (6 months).</span>
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <label className="field-label" htmlFor="edit-ka-body">
+                        Life-sign SMS message text
+                      </label>
+                      <input
+                        id="edit-ka-body"
+                        type="text"
+                        placeholder="CellularBox SIM life-sign"
+                        value={eKaBody}
+                        onChange={(e) => setEKaBody(e.target.value)}
+                      />
+                      <span className="field-hint">
+                        Optional placeholders: <code>{'{name}'}</code>, <code>{'{phone}'}</code>, <code>{'{date}'}</code>.
+                      </span>
+                    </div>
+
+                    <label className="row gap-sm small">
+                      <input
+                        type="checkbox"
+                        checked={eKaReset}
+                        onChange={(e) => setEKaReset(e.target.checked)}
+                      />
+                      <span>Reset timer automatically whenever a regular outgoing SMS/MMS is sent from this phone (only send if idle)</span>
+                    </label>
+                  </div>
+                )}
               </div>
             </div>
             <div className="modal-foot">

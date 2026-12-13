@@ -98,6 +98,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/ui/phones/{id}", s.requireCSRF(s.requireUser(s.handleUIUpdatePhone)))
 	s.mux.HandleFunc("POST /api/ui/phones/{id}/rotate-token", s.requireCSRF(s.requireUser(s.handleUIRotatePhoneToken)))
 	s.mux.HandleFunc("POST /api/ui/phones/{id}/ussd", s.requireCSRF(s.requireUser(s.handleUITriggerUSSD)))
+	s.mux.HandleFunc("POST /api/ui/phones/{id}/keepalive", s.requireCSRF(s.requireUser(s.handleUITriggerKeepalive)))
 	s.mux.HandleFunc("DELETE /api/ui/phones/{id}", s.requireCSRF(s.requireUser(s.handleUIDeletePhone)))
 
 	s.mux.HandleFunc("GET /api/ui/api-keys", s.requireUser(s.handleUIListAPIKeys))

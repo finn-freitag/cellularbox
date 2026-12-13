@@ -136,6 +136,10 @@ func (s *Server) handleUIUpdatePhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
+	if req.KeepaliveEnabled && strings.TrimSpace(req.KeepaliveTo) == "" {
+		writeErr(w, http.StatusBadRequest, "missing_keepalive_to", "enter a recipient phone number to enable scheduled life-sign SMS")
+		return
+	}
 	p, err := s.store.UpdatePhoneSettings(r.Context(), u.ID, phoneID, req)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -202,6 +206,31 @@ func (s *Server) handleUITriggerUSSD(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": res,
 		"phone":  updated,
+	})
+}
+
+func (s *Server) handleUITriggerKeepalive(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	phoneID := r.PathValue("id")
+	p, err := s.store.GetPhoneByID(r.Context(), u.ID, phoneID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "phone not found")
+		return
+	}
+	msg, err := s.hub.SendKeepaliveNow(r.Context(), p)
+	if err != nil {
+		if errors.Is(err, phonehub.ErrPhoneOffline) {
+			writeErr(w, http.StatusConflict, "phone_offline", "phone is offline")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "keepalive_failed", err.Error())
+		return
+	}
+	updated, _ := s.store.GetPhoneByID(r.Context(), u.ID, phoneID)
+	updated.Online = s.hub.IsOnline(phoneID)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"message": msg,
+		"phone":   updated,
 	})
 }
 

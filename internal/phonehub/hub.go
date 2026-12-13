@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -261,6 +262,7 @@ func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
 		if err == nil {
 			p.Online = true
 			h.events.Publish(pc.userID, "phone.updated", p)
+			go h.checkPhoneKeepalive(h.ctx, p, time.Now().UTC())
 		}
 		_ = pc.sendJSON(map[string]any{"type": "hello_ack", "effective_number": p.PhoneNumber})
 
@@ -320,6 +322,13 @@ func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
 		h.events.Publish(pc.userID, "message.updated", msg)
 		if status == "sent" || status == "delivered" || status == "failed" {
 			h.notifyMessageWaiters(msg)
+			ok := status == "sent" || status == "delivered"
+			if updatedPhone, matched, err := h.store.MarkPhoneKeepaliveResult(ctx, pc.phoneID, msg.ID, ok, f.Error); err == nil {
+				if matched || (ok && updatedPhone.KeepaliveEnabled && updatedPhone.KeepaliveResetOnActivity) {
+					updatedPhone.Online = h.IsOnline(pc.phoneID)
+					h.events.Publish(pc.userID, "phone.updated", updatedPhone)
+				}
+			}
 		}
 
 	case "ussd_result":
@@ -523,6 +532,95 @@ func (h *Hub) TriggerUSSD(ctx context.Context, phone store.Phone, overrideCode s
 	}
 }
 
+// SendKeepaliveNow creates and dispatches a SIM life-sign SMS for phone immediately.
+func (h *Hub) SendKeepaliveNow(ctx context.Context, phone store.Phone) (store.Message, error) {
+	to := strings.TrimSpace(phone.KeepaliveTo)
+	if to == "" {
+		return store.Message{}, errors.New("no life-sign recipient phone number configured for this phone")
+	}
+	if !h.IsOnline(phone.ID) {
+		return store.Message{}, ErrPhoneOffline
+	}
+	body := strings.TrimSpace(phone.KeepaliveBody)
+	if body == "" {
+		body = store.DefaultKeepaliveBody
+	}
+	body = strings.NewReplacer(
+		"{phone}", phone.PhoneNumber,
+		"{name}", phone.Name,
+		"{date}", time.Now().UTC().Format("2006-01-02"),
+	).Replace(body)
+
+	msg, _, err := h.store.CreateMessage(ctx, store.Message{
+		UserID:     phone.UserID,
+		PhoneID:    phone.ID,
+		Direction:  "outbound",
+		Kind:       "sms",
+		FromNumber: phone.PhoneNumber,
+		ToNumber:   to,
+		Body:       body,
+		Status:     "queued",
+		PartsCount: 1,
+	}, nil)
+	if err != nil {
+		return store.Message{}, err
+	}
+
+	updatedPhone, err := h.store.MarkPhoneKeepaliveDispatched(ctx, phone.ID, msg.ID)
+	if err == nil {
+		updatedPhone.Online = h.IsOnline(phone.ID)
+		h.events.Publish(phone.UserID, "phone.updated", updatedPhone)
+	}
+
+	h.events.Publish(phone.UserID, "message.created", msg)
+	if h.DispatchOutbound(msg) {
+		if refreshed, err := h.store.GetMessageByIDAnyUser(ctx, msg.ID); err == nil {
+			msg = refreshed
+		}
+	}
+	return msg, nil
+}
+
+// CheckKeepalives evaluates all connected phones and dispatches any overdue SIM life-sign SMS.
+func (h *Hub) CheckKeepalives(ctx context.Context) {
+	phones, err := h.store.ListAllPhones(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	for _, p := range phones {
+		h.checkPhoneKeepalive(ctx, p, now)
+	}
+}
+
+func (h *Hub) checkPhoneKeepalive(ctx context.Context, p store.Phone, now time.Time) {
+	if !p.KeepaliveEnabled || strings.TrimSpace(p.KeepaliveTo) == "" || !h.IsOnline(p.ID) {
+		return
+	}
+	nextDue, ok := p.KeepaliveNextDueTime()
+	if !ok || now.Before(nextDue) {
+		return
+	}
+
+	// Avoid duplicate dispatches while an earlier life-sign SMS is still in flight (< 24h)
+	// or within the 6-hour retry cooldown after a failed attempt.
+	if p.KeepaliveLastAttemptAt != "" {
+		if lastAttempt, err := time.Parse(time.RFC3339Nano, p.KeepaliveLastAttemptAt); err == nil {
+			if p.KeepalivePendingMsgID != "" && now.Sub(lastAttempt) < 24*time.Hour {
+				return
+			}
+			if p.KeepalivePendingMsgID == "" && now.Sub(lastAttempt) < 6*time.Hour {
+				return
+			}
+		}
+	}
+
+	slog.Info("dispatching scheduled SIM life-sign SMS", "phone_id", p.ID, "name", p.Name, "to", p.KeepaliveTo)
+	if _, err := h.SendKeepaliveNow(ctx, p); err != nil {
+		slog.Warn("scheduled SIM life-sign SMS failed to dispatch", "phone_id", p.ID, "err", err)
+	}
+}
+
 func (h *Hub) ussdSchedulerLoop() {
 	defer h.wg.Done()
 	ticker := time.NewTicker(1 * time.Minute)
@@ -538,6 +636,7 @@ func (h *Hub) ussdSchedulerLoop() {
 			}
 			now := time.Now().UTC()
 			for _, p := range phones {
+				h.checkPhoneKeepalive(h.ctx, p, now)
 				if p.USSDIntervalMin <= 0 || p.USSDCode == "" || !h.IsOnline(p.ID) {
 					continue
 				}

@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -378,5 +379,183 @@ func TestFullEndToEndGateway(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "Private SMS not for scoped key") {
 		t.Fatal("scoped API key leaked incoming message from disallowed sender!")
+	}
+}
+
+func TestPhoneKeepaliveLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		ListenAddr:      ":0",
+		DataDir:         tmp,
+		DBPath:          filepath.Join(tmp, "keepalive.db"),
+		MediaDir:        filepath.Join(tmp, "media"),
+		MaxAttachmentMB: 10,
+		SessionTTLHours: 24,
+	}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ev := events.NewBroker()
+	wh := webhooks.NewDispatcher(st, ev, cfg.MediaDir, "")
+	defer wh.Close()
+	hub := phonehub.NewHub(st, ev, wh)
+	defer hub.Close()
+
+	srvHandler, err := api.NewServer(cfg, st, ev, wh, hub, docs.OpenAPIYAML)
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srvHandler)
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	uiClient := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	uiReq := func(method, path string, body any) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Requested-With", "CellularBox")
+		resp, err := uiClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	resp, raw := uiReq(http.MethodPost, "/api/ui/setup", map[string]string{
+		"email":    "finn@example.com",
+		"name":     "Finn",
+		"password": "super-secret-password",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %s", raw)
+	}
+
+	// Create two phones to prove individual per-phone scheduling
+	resp, raw = uiReq(http.MethodPost, "/api/ui/phones", map[string]string{"name": "Prepaid SIM 1"})
+	var p1Resp struct {
+		Phone store.Phone `json:"phone"`
+		Token string      `json:"token"`
+	}
+	_ = json.Unmarshal(raw, &p1Resp)
+
+	resp, raw = uiReq(http.MethodPost, "/api/ui/phones", map[string]string{"name": "Prepaid SIM 2"})
+	var p2Resp struct {
+		Phone store.Phone `json:"phone"`
+		Token string      `json:"token"`
+	}
+	_ = json.Unmarshal(raw, &p2Resp)
+
+	// Enable 6-month (180-day) life-sign SMS ONLY on Phone 1
+	resetOnActivity := false
+	resp, raw = uiReq(http.MethodPut, "/api/ui/phones/"+p1Resp.Phone.ID, store.PhoneSettingsUpdate{
+		Name:                     "Prepaid SIM 1",
+		KeepaliveEnabled:         true,
+		KeepaliveIntervalDays:    180,
+		KeepaliveTo:              "+491701234567",
+		KeepaliveBody:            "Life-sign from {name} ({phone})",
+		KeepaliveResetOnActivity: &resetOnActivity,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update phone1 keepalive failed (%d): %s", resp.StatusCode, raw)
+	}
+	var updResp struct {
+		Phone store.Phone `json:"phone"`
+	}
+	_ = json.Unmarshal(raw, &updResp)
+	if !updResp.Phone.KeepaliveEnabled || updResp.Phone.KeepaliveIntervalDays != 180 || updResp.Phone.KeepaliveNextAt == "" {
+		t.Fatalf("expected active 180d keepalive schedule, got: %+v", updResp.Phone)
+	}
+
+	// Connect simulated Phone 1 over WebSocket
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/phone/ws"
+	wsHeaders := http.Header{}
+	wsHeaders.Set("Authorization", "Bearer "+p1Resp.Token)
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
+	if err != nil {
+		t.Fatalf("phone1 ws dial: %v", err)
+	}
+	defer ws.Close()
+
+	_ = ws.WriteJSON(map[string]any{
+		"type":         "hello",
+		"phone_number": "+4915111112222",
+	})
+
+	sentFrames := make(chan map[string]any, 4)
+	go func() {
+		for {
+			var frame map[string]any
+			if err := ws.ReadJSON(&frame); err != nil {
+				return
+			}
+			if frame["type"] == "send_sms" {
+				sentFrames <- frame
+				_ = ws.WriteJSON(map[string]any{
+					"type":       "message_status",
+					"message_id": frame["message_id"],
+					"status":     "sent",
+				})
+			}
+		}
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+
+	// 1. Trigger manual life-sign SMS now and verify placeholder expansion + updated keepalive_last_sent_at
+	resp, raw = uiReq(http.MethodPost, "/api/ui/phones/"+p1Resp.Phone.ID+"/keepalive", nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("manual keepalive failed (%d): %s", resp.StatusCode, raw)
+	}
+	select {
+	case fr := <-sentFrames:
+		if fr["to"] != "+491701234567" {
+			t.Fatalf("unexpected recipient: %v", fr["to"])
+		}
+		if fr["body"] != "Life-sign from Prepaid SIM 1 (+4915111112222)" {
+			t.Fatalf("unexpected expanded body: %v", fr["body"])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for manual keepalive SMS")
+	}
+
+	time.Sleep(60 * time.Millisecond)
+	p1After, err := st.GetPhoneByIDAnyUser(context.Background(), p1Resp.Phone.ID)
+	if err != nil || p1After.KeepaliveLastSentAt == "" || p1After.KeepalivePendingMsgID != "" {
+		t.Fatalf("expected keepalive_last_sent_at set and pending cleared, got: %+v (err=%v)", p1After, err)
+	}
+
+	// 2. Simulate 181 days elapsed (> 6 months) and run scheduler check -> should auto-send life-sign SMS
+	oldTime := time.Now().UTC().Add(-181 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if err := st.SetPhoneKeepaliveTimestamps(context.Background(), p1Resp.Phone.ID, oldTime, oldTime, ""); err != nil {
+		t.Fatalf("backdate keepalive: %v", err)
+	}
+	hub.CheckKeepalives(context.Background())
+
+	select {
+	case fr := <-sentFrames:
+		if fr["to"] != "+491701234567" {
+			t.Fatalf("unexpected scheduled recipient: %v", fr["to"])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for scheduled 6-month keepalive SMS")
+	}
+
+	// Phone 2 must remain unaffected
+	p2After, _ := st.GetPhoneByIDAnyUser(context.Background(), p2Resp.Phone.ID)
+	if p2After.KeepaliveEnabled || p2After.KeepaliveLastSentAt != "" {
+		t.Fatalf("expected phone 2 keepalive untouched, got: %+v", p2After)
 	}
 }

@@ -1,0 +1,10 @@
+ALTER TABLE phones ADD COLUMN keepalive_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE phones ADD COLUMN keepalive_interval_days INTEGER NOT NULL DEFAULT 180;
+ALTER TABLE phones ADD COLUMN keepalive_to TEXT NOT NULL DEFAULT '';
+ALTER TABLE phones ADD COLUMN keepalive_body TEXT NOT NULL DEFAULT 'CellularBox SIM life-sign';
+ALTER TABLE phones ADD COLUMN keepalive_reset_on_activity INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE phones ADD COLUMN keepalive_started_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE phones ADD COLUMN keepalive_last_sent_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE phones ADD COLUMN keepalive_last_attempt_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE phones ADD COLUMN keepalive_pending_msg_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE phones ADD COLUMN last_keepalive_error TEXT NOT NULL DEFAULT '';

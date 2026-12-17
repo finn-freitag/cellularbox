@@ -42,6 +42,9 @@ class DashboardClient(
 
     private var backoffMs = 1500L
 
+    /** Invoked when a connect attempt fails while the phone has no network at all. */
+    var onNoNetwork: (() -> Unit)? = null
+
     /** Highest log seq sent on the current connection (re-sent from the last ack after reconnects). */
     @Volatile
     private var logSentSeq = 0L
@@ -54,6 +57,7 @@ class DashboardClient(
         heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive && running.get()) {
                 delay(35_000L)
+                GatewayState.markAlive(context)
                 if (connected) {
                     sendHeartbeat()
                     flushOfflineQueue()
@@ -168,6 +172,7 @@ class DashboardClient(
         GatewayState.log(
             "Disconnected ($reason) — retry in ${wait / 1000}s [${com.finnfreitag.cellularbox.service.NetDiag.describe(context)}]"
         )
+        if (!hasActiveNetwork()) onNoNetwork?.invoke()
         reconnectJob?.cancel()
         reconnectJob = scope.launch(Dispatchers.IO) {
             delay(wait)
@@ -384,6 +389,14 @@ class DashboardClient(
         val updated = (recent + messageId).takeLast(500)
         sp.edit().putString("handled_ids", updated.joinToString(",")).commit()
         return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hasActiveNetwork(): Boolean = try {
+        (context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager)
+            ?.activeNetworkInfo?.isConnected == true
+    } catch (_: Exception) {
+        true
     }
 
     private fun buildWsUrl(baseUrl: String): String? {

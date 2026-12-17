@@ -27,6 +27,7 @@ import com.finnfreitag.cellularbox.net.DashboardClient
 import com.finnfreitag.cellularbox.net.TlsCompat
 import com.finnfreitag.cellularbox.telephony.MmsObserver
 import android.net.NetworkInfo
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +38,12 @@ import kotlinx.coroutines.launch
 
 class GatewayService : Service(), GatewayState.Listener {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // A failing background task must never take the whole gateway process down with it.
+    private val serviceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main + CoroutineExceptionHandler { _, e ->
+            GatewayState.log("Internal error (gateway kept running): ${e.javaClass.simpleName}: ${e.message}")
+        }
+    )
     private var client: DashboardClient? = null
     private var mmsObserver: MmsObserver? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -107,7 +113,7 @@ class GatewayService : Service(), GatewayState.Listener {
     private var wifiRecoveryJob: Job? = null
 
     @Suppress("DEPRECATION")
-    private fun startWifiRecovery() {
+    fun startWifiRecovery() {
         if (wifiRecoveryJob?.isActive == true) return
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
@@ -116,13 +122,24 @@ class GatewayService : Service(), GatewayState.Listener {
             delay(3_000L)
             var round = 0
             while (System.currentTimeMillis() - started < 10 * 60_000L) {
-                if (cm.activeNetworkInfo?.isConnected == true) {
+                val online = try {
+                    cm.activeNetworkInfo?.isConnected == true
+                } catch (_: Exception) {
+                    false
+                }
+                if (online) {
                     if (round > 0) {
                         GatewayState.log("Network back after ${(System.currentTimeMillis() - started) / 1000}s of Wi-Fi recovery")
                     }
                     return@launch
                 }
-                if (!wm.isWifiEnabled) return@launch
+                val wifiOn = try {
+                    wm.isWifiEnabled
+                } catch (e: Exception) {
+                    GatewayState.log("Wi-Fi recovery unavailable: ${e.message}")
+                    return@launch
+                }
+                if (!wifiOn) return@launch
                 if (round == 0) {
                     GatewayState.log("No network — forcing Wi-Fi reconnect [${NetDiag.describeRadio(this@GatewayService)}]")
                 }
@@ -180,6 +197,7 @@ class GatewayService : Service(), GatewayState.Listener {
             addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
         })
         GatewayState.log("Gateway started [${NetDiag.describe(this)}] [${NetDiag.describeRadio(this)}]")
+        GatewayState.reportPreviousRun(this)
         registerReceiver(powerReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -196,12 +214,14 @@ class GatewayService : Service(), GatewayState.Listener {
             GatewayState.log("Network callback unavailable: ${e.message}")
         }
 
+        dashClient.onNoNetwork = { serviceScope.launch { startWifiRecovery() } }
         dashClient.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                GatewayState.markCleanStop(this)
                 Prefs(this).serviceEnabled = false
                 stopSelf()
                 return START_NOT_STICKY
@@ -367,6 +387,7 @@ class GatewayService : Service(), GatewayState.Listener {
         }
 
         fun stop(context: Context) {
+            GatewayState.markCleanStop(context)
             context.stopService(Intent(context, GatewayService::class.java))
             GatewayState.setStatus(GatewayState.Status.STOPPED, "Stopped")
         }

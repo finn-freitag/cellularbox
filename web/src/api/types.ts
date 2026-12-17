@@ -46,6 +46,7 @@ export interface Phone {
   keepalive_to: string
   keepalive_body: string
   keepalive_reset_on_activity: boolean
+  mms_send_enabled: boolean
   keepalive_started_at: string
   keepalive_last_sent_at: string
   keepalive_next_at: string

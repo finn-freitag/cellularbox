@@ -36,6 +36,12 @@ export function MessagesPage({
   const [files, setFiles] = useState<FileList | null>(null)
   const [sending, setSending] = useState(false)
 
+  const selectedPhone = phones.find((p) => p.id === phoneId)
+  // MMS are possible if the chosen phone (or, on auto, any phone) is allowed to send them.
+  const mmsPossible = selectedPhone ? selectedPhone.mms_send_enabled !== false : phones.some((p) => p.mms_send_enabled !== false)
+  const smsOnlyNote = selectedPhone
+    ? `${selectedPhone.name} is set to SMS only — MMS can't be sent from it.`
+    : 'All phones are set to SMS only — MMS can\'t be sent.'
   const phoneNameById = new Map(phones.map((p) => [p.id, `${p.name}${p.phone_number ? ` (${p.phone_number})` : ''}`]))
 
   const handleSend = async (e: FormEvent) => {
@@ -45,9 +51,9 @@ export function MessagesPage({
       const fd = new FormData()
       fd.set('to', to)
       if (phoneId) fd.set('phone_id', phoneId)
-      if (subject.trim()) fd.set('subject', subject.trim())
+      if (mmsPossible && subject.trim()) fd.set('subject', subject.trim())
       fd.set('body', body)
-      if (files) {
+      if (mmsPossible && files) {
         for (let i = 0; i < files.length; i++) {
           fd.append('attachments', files[i])
         }
@@ -250,6 +256,7 @@ export function MessagesPage({
                     <option key={p.id} value={p.id}>
                       {p.online ? '● ' : '○ '}
                       {p.name} {p.phone_number ? `(${p.phone_number})` : ''}
+                      {p.mms_send_enabled === false ? ' · SMS only' : ''}
                     </option>
                   ))}
                 </select>
@@ -269,6 +276,8 @@ export function MessagesPage({
               />
             </div>
 
+            {mmsPossible ? (
+              <>
             <div className="grid-2">
               <div className="field">
                 <label className="field-label" htmlFor="send-subject">
@@ -298,13 +307,17 @@ export function MessagesPage({
             <span className="field-hint">
               Attaching files or setting a subject sends an <strong>MMS</strong>; plain text sends a standard <strong>SMS</strong>.
             </span>
+              </>
+            ) : (
+              <span className="field-hint">{smsOnlyNote}</span>
+            )}
           </div>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={() => setComposeOpen(false)}>
               Cancel
             </button>
             <button type="submit" className="btn btn-primary" disabled={sending}>
-              {sending ? 'Sending…' : files && files.length > 0 || subject.trim() ? 'Send MMS' : 'Send SMS'}
+              {sending ? 'Sending…' : mmsPossible && ((files && files.length > 0) || subject.trim()) ? 'Send MMS' : 'Send SMS'}
             </button>
           </div>
         </form>

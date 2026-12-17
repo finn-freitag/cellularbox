@@ -157,6 +157,11 @@ func (s *Server) handleUIUpdatePhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db_error", "failed to update phone")
 		return
 	}
+	if !p.MMSSendEnabled {
+		if n, err := s.store.FailPendingOutboundMMS(r.Context(), p.ID, "phone is set to SMS only (cannot send MMS)"); err == nil && n > 0 {
+			s.events.Publish(u.ID, "message.updated", map[string]any{"phone_id": p.ID})
+		}
+	}
 	p.Online = s.hub.IsOnline(p.ID)
 	s.events.Publish(u.ID, "phone.updated", p)
 	writeJSON(w, http.StatusOK, map[string]any{"phone": p})
@@ -462,8 +467,12 @@ func (s *Server) handleUISendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	phone, err := s.selectPhoneForSend(r.Context(), u.ID, nil, parsed.PhoneID, parsed.From)
+	phone, err := s.selectPhoneForSend(r.Context(), u.ID, nil, parsed.PhoneID, parsed.From, parsed.Type == "mms")
 	if err != nil {
+		if errors.Is(err, errMMSNotSupported) {
+			writeErr(w, http.StatusUnprocessableEntity, "mms_not_supported", err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "no_phone_available", err.Error())
 		return
 	}

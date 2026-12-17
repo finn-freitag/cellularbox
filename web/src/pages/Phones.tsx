@@ -48,6 +48,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
   const [eKaTo, setEKaTo] = useState('')
   const [eKaBody, setEKaBody] = useState('CellularBox SIM life-sign')
   const [eKaReset, setEKaReset] = useState(true)
+  const [eMmsEnabled, setEMmsEnabled] = useState(true)
   const [savingEdit, setSavingEdit] = useState(false)
 
   const openEdit = (p: Phone) => {
@@ -62,6 +63,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
     setEKaTo(p.keepalive_to)
     setEKaBody(p.keepalive_body || 'CellularBox SIM life-sign')
     setEKaReset(p.keepalive_reset_on_activity)
+    setEMmsEnabled(p.mms_send_enabled !== false)
   }
 
   const handleCreate = async (e: FormEvent) => {
@@ -102,6 +104,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
           keepalive_to: eKaTo,
           keepalive_body: eKaBody,
           keepalive_reset_on_activity: eKaReset,
+          mms_send_enabled: eMmsEnabled,
         }),
       })
       setEditPhone(null)
@@ -239,6 +242,11 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                     {p.online ? 'Online' : 'Offline'}
                   </span>
                   <h2>{p.name}</h2>
+                  {p.mms_send_enabled === false && (
+                    <span className="badge badge-neutral" title="This phone only sends SMS; MMS are rejected">
+                      SMS only
+                    </span>
+                  )}
                 </div>
                 <div className="row gap-xs">
                   <button
@@ -528,6 +536,15 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                   </span>
                 </div>
               </div>
+
+              <label className="row gap-sm small">
+                <input type="checkbox" checked={eMmsEnabled} onChange={(e) => setEMmsEnabled(e.target.checked)} />
+                <span>
+                  This phone can send MMS. Turn off for phones that can only send SMS: MMS to this phone are then
+                  rejected in the dashboard and the API, and MMS still waiting for it are marked failed. Receiving MMS is
+                  not affected.
+                </span>
+              </label>
 
               <div className="grid-2">
                 <div className="field">

@@ -16,44 +16,46 @@ const (
 )
 
 type Phone struct {
-	ID                      string   `json:"id"`
-	UserID                  string   `json:"user_id"`
-	Name                    string   `json:"name"`
-	TokenPrefix             string   `json:"token_prefix"`
-	PhoneNumber             string   `json:"phone_number"`
-	ReportedNumber          string   `json:"reported_number"`
-	NumberOverride          string   `json:"number_override"`
-	Carrier                 string   `json:"carrier"`
-	DeviceModel             string   `json:"device_model"`
-	AndroidVersion          string   `json:"android_version"`
-	AppVersion              string   `json:"app_version"`
-	SimSlot                 int      `json:"sim_slot"`
-	BatteryPct              int      `json:"battery_pct"`
-	SignalDbm               int      `json:"signal_dbm"`
-	Capabilities            []string `json:"capabilities"`
-	USSDCode                string   `json:"ussd_code"`
-	USSDRegex               string   `json:"ussd_regex"`
-	USSDIntervalMin         int      `json:"ussd_interval_min"`
-	BalanceAmount           string   `json:"balance_amount"`
-	BalanceCurrency         string   `json:"balance_currency"`
-	BalanceRaw              string   `json:"balance_raw"`
-	BalanceUpdatedAt        string   `json:"balance_updated_at"`
-	LastUSSDError           string   `json:"last_ussd_error"`
-	KeepaliveEnabled        bool     `json:"keepalive_enabled"`
-	KeepaliveIntervalDays   int      `json:"keepalive_interval_days"`
-	KeepaliveTo             string   `json:"keepalive_to"`
-	KeepaliveBody           string   `json:"keepalive_body"`
-	KeepaliveResetOnActivity bool    `json:"keepalive_reset_on_activity"`
-	KeepaliveStartedAt      string   `json:"keepalive_started_at"`
-	KeepaliveLastSentAt     string   `json:"keepalive_last_sent_at"`
-	KeepaliveLastAttemptAt  string   `json:"keepalive_last_attempt_at"`
-	KeepalivePendingMsgID   string   `json:"keepalive_pending_msg_id,omitempty"`
-	LastKeepaliveError      string   `json:"last_keepalive_error"`
-	LastOutboundSentAt      string   `json:"last_outbound_sent_at"`
-	KeepaliveNextAt         string   `json:"keepalive_next_at"`
-	LastSeenAt              string   `json:"last_seen_at"`
-	CreatedAt               string   `json:"created_at"`
-	Online                  bool     `json:"online"`
+	ID               string   `json:"id"`
+	UserID           string   `json:"user_id"`
+	Name             string   `json:"name"`
+	TokenPrefix      string   `json:"token_prefix"`
+	PhoneNumber      string   `json:"phone_number"`
+	ReportedNumber   string   `json:"reported_number"`
+	NumberOverride   string   `json:"number_override"`
+	Carrier          string   `json:"carrier"`
+	DeviceModel      string   `json:"device_model"`
+	AndroidVersion   string   `json:"android_version"`
+	AppVersion       string   `json:"app_version"`
+	SimSlot          int      `json:"sim_slot"`
+	BatteryPct       int      `json:"battery_pct"`
+	SignalDbm        int      `json:"signal_dbm"`
+	Capabilities     []string `json:"capabilities"`
+	USSDCode         string   `json:"ussd_code"`
+	USSDRegex        string   `json:"ussd_regex"`
+	USSDIntervalMin  int      `json:"ussd_interval_min"`
+	BalanceAmount    string   `json:"balance_amount"`
+	BalanceCurrency  string   `json:"balance_currency"`
+	BalanceRaw       string   `json:"balance_raw"`
+	BalanceUpdatedAt string   `json:"balance_updated_at"`
+	LastUSSDError    string   `json:"last_ussd_error"`
+	// MMSSendEnabled is false when the user marked the phone as unable to send MMS (SMS only).
+	MMSSendEnabled           bool   `json:"mms_send_enabled"`
+	KeepaliveEnabled         bool   `json:"keepalive_enabled"`
+	KeepaliveIntervalDays    int    `json:"keepalive_interval_days"`
+	KeepaliveTo              string `json:"keepalive_to"`
+	KeepaliveBody            string `json:"keepalive_body"`
+	KeepaliveResetOnActivity bool   `json:"keepalive_reset_on_activity"`
+	KeepaliveStartedAt       string `json:"keepalive_started_at"`
+	KeepaliveLastSentAt      string `json:"keepalive_last_sent_at"`
+	KeepaliveLastAttemptAt   string `json:"keepalive_last_attempt_at"`
+	KeepalivePendingMsgID    string `json:"keepalive_pending_msg_id,omitempty"`
+	LastKeepaliveError       string `json:"last_keepalive_error"`
+	LastOutboundSentAt       string `json:"last_outbound_sent_at"`
+	KeepaliveNextAt          string `json:"keepalive_next_at"`
+	LastSeenAt               string `json:"last_seen_at"`
+	CreatedAt                string `json:"created_at"`
+	Online                   bool   `json:"online"`
 }
 
 func (p *Phone) computeDerived() {
@@ -139,6 +141,7 @@ type PhoneSettingsUpdate struct {
 	KeepaliveTo              string `json:"keepalive_to"`
 	KeepaliveBody            string `json:"keepalive_body"`
 	KeepaliveResetOnActivity *bool  `json:"keepalive_reset_on_activity"`
+	MMSSendEnabled           *bool  `json:"mms_send_enabled"`
 }
 
 const phoneColumns = `
@@ -150,13 +153,14 @@ const phoneColumns = `
 	keepalive_enabled, keepalive_interval_days, keepalive_to, keepalive_body,
 	keepalive_reset_on_activity, keepalive_started_at, keepalive_last_sent_at,
 	keepalive_last_attempt_at, keepalive_pending_msg_id, last_keepalive_error,
+	mms_send_disabled,
 	COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.phone_id = phones.id AND m.direction = 'outbound' AND m.status IN ('sent', 'delivered')), ''),
 	last_seen_at, created_at`
 
 func scanPhone(scanner interface{ Scan(dest ...any) error }) (Phone, error) {
 	var p Phone
 	var capsJSON string
-	var kaEnabled, kaReset int
+	var kaEnabled, kaReset, mmsDisabled int
 	err := scanner.Scan(
 		&p.ID, &p.UserID, &p.Name, &p.TokenPrefix,
 		&p.ReportedNumber, &p.NumberOverride, &p.Carrier, &p.DeviceModel, &p.AndroidVersion, &p.AppVersion,
@@ -166,6 +170,7 @@ func scanPhone(scanner interface{ Scan(dest ...any) error }) (Phone, error) {
 		&kaEnabled, &p.KeepaliveIntervalDays, &p.KeepaliveTo, &p.KeepaliveBody,
 		&kaReset, &p.KeepaliveStartedAt, &p.KeepaliveLastSentAt,
 		&p.KeepaliveLastAttemptAt, &p.KeepalivePendingMsgID, &p.LastKeepaliveError,
+		&mmsDisabled,
 		&p.LastOutboundSentAt,
 		&p.LastSeenAt, &p.CreatedAt,
 	)
@@ -174,6 +179,7 @@ func scanPhone(scanner interface{ Scan(dest ...any) error }) (Phone, error) {
 	}
 	p.KeepaliveEnabled = kaEnabled != 0
 	p.KeepaliveResetOnActivity = kaReset != 0
+	p.MMSSendEnabled = mmsDisabled == 0
 	p.Capabilities = unmarshalStringSlice(capsJSON)
 	if len(p.Capabilities) == 0 {
 		p.Capabilities = []string{"sms", "mms"}
@@ -356,6 +362,10 @@ func (s *Store) UpdatePhoneSettings(ctx context.Context, userID, phoneID string,
 	if u.KeepaliveResetOnActivity != nil {
 		kaReset = *u.KeepaliveResetOnActivity
 	}
+	mmsEnabled := existing.MMSSendEnabled
+	if u.MMSSendEnabled != nil {
+		mmsEnabled = *u.MMSSendEnabled
+	}
 	kaStartedAt := existing.KeepaliveStartedAt
 	if u.KeepaliveEnabled && (!existing.KeepaliveEnabled || kaStartedAt == "") {
 		kaStartedAt = nowISO()
@@ -374,6 +384,7 @@ func (s *Store) UpdatePhoneSettings(ctx context.Context, userID, phoneID string,
 			keepalive_body = ?,
 			keepalive_reset_on_activity = ?,
 			keepalive_started_at = ?,
+			mms_send_disabled = ?,
 			last_keepalive_error = CASE WHEN ? = 0 THEN '' ELSE last_keepalive_error END
 		WHERE id = ? AND user_id = ?`,
 		name,
@@ -387,6 +398,7 @@ func (s *Store) UpdatePhoneSettings(ctx context.Context, userID, phoneID string,
 		kaBody,
 		boolToInt(kaReset),
 		kaStartedAt,
+		boolToInt(!mmsEnabled),
 		boolToInt(u.KeepaliveEnabled),
 		phoneID, userID,
 	)

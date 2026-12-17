@@ -126,7 +126,10 @@ func (s *Server) parseSendRequest(r *http.Request) (parsedSendReq, error) {
 	return req, nil
 }
 
-func (s *Server) selectPhoneForSend(ctx context.Context, userID string, key *store.APIKey, phoneID, fromNumber string) (store.Phone, error) {
+// errMMSNotSupported is returned when an MMS is addressed to a phone marked as SMS-only.
+var errMMSNotSupported = errors.New("this phone is set to SMS only and cannot send MMS")
+
+func (s *Server) selectPhoneForSend(ctx context.Context, userID string, key *store.APIKey, phoneID, fromNumber string, needMMS bool) (store.Phone, error) {
 	phones, err := s.store.ListPhonesByUser(ctx, userID)
 	if err != nil {
 		return store.Phone{}, err
@@ -144,10 +147,17 @@ func (s *Server) selectPhoneForSend(ctx context.Context, userID string, key *sto
 		return store.Phone{}, errors.New("no phones are configured or permitted for this key")
 	}
 
+	pick := func(p store.Phone) (store.Phone, error) {
+		if needMMS && !p.MMSSendEnabled {
+			return store.Phone{}, fmt.Errorf("phone %q (%s) is set to SMS only and cannot send MMS: %w", p.Name, p.ID, errMMSNotSupported)
+		}
+		return p, nil
+	}
+
 	if phoneID != "" {
 		for _, p := range allowed {
 			if p.ID == phoneID {
-				return p, nil
+				return pick(p)
 			}
 		}
 		return store.Phone{}, fmt.Errorf("phone %q not found or not permitted", phoneID)
@@ -157,18 +167,31 @@ func (s *Server) selectPhoneForSend(ctx context.Context, userID string, key *sto
 		normFrom := auth.NormalizeAddress(fromNumber)
 		for _, p := range allowed {
 			if auth.NormalizeAddress(p.PhoneNumber) == normFrom && normFrom != "" {
-				return p, nil
+				return pick(p)
 			}
 		}
 		return store.Phone{}, fmt.Errorf("no permitted phone matches sender number %q", fromNumber)
 	}
 
-	for _, p := range allowed {
+	// Automatic selection: only phones that can send this message type.
+	candidates := allowed
+	if needMMS {
+		candidates = make([]store.Phone, 0, len(allowed))
+		for _, p := range allowed {
+			if p.MMSSendEnabled {
+				candidates = append(candidates, p)
+			}
+		}
+		if len(candidates) == 0 {
+			return store.Phone{}, fmt.Errorf("none of the permitted phones can send MMS (all are set to SMS only): %w", errMMSNotSupported)
+		}
+	}
+	for _, p := range candidates {
 		if p.Online {
 			return p, nil
 		}
 	}
-	return allowed[0], nil
+	return candidates[0], nil
 }
 
 func (s *Server) enqueueAndDispatchSend(ctx context.Context, userID, apiKeyID string, phone store.Phone, req parsedSendReq) (store.Message, error) {
@@ -244,8 +267,12 @@ func (s *Server) handleV1SendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "recipient_forbidden", fmt.Sprintf("this API key is not permitted to send messages to %q", parsed.To))
 		return
 	}
-	phone, err := s.selectPhoneForSend(r.Context(), key.UserID, &key, parsed.PhoneID, parsed.From)
+	phone, err := s.selectPhoneForSend(r.Context(), key.UserID, &key, parsed.PhoneID, parsed.From, parsed.Type == "mms")
 	if err != nil {
+		if errors.Is(err, errMMSNotSupported) {
+			writeErr(w, http.StatusUnprocessableEntity, "mms_not_supported", err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "phone_unavailable", err.Error())
 		return
 	}

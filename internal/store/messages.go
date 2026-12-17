@@ -368,3 +368,15 @@ func (s *Store) ListMessages(ctx context.Context, f MessageFilter) ([]Message, e
 	}
 	return out, nil
 }
+
+// FailPendingOutboundMMS marks all not-yet-finished outbound MMS of a phone as failed
+// (used when the phone is switched to SMS only) and returns how many were affected.
+func (s *Store) FailPendingOutboundMMS(ctx context.Context, phoneID, reason string) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET status = 'failed', error_text = ?, updated_at = ? WHERE phone_id = ? AND direction = 'outbound' AND kind = 'mms' AND status IN ('queued', 'dispatched')`,
+		reason, nowISO(), phoneID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

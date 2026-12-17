@@ -1,0 +1,1 @@
+ALTER TABLE phones ADD COLUMN mms_send_disabled INTEGER NOT NULL DEFAULT 0;

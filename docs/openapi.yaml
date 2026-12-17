@@ -137,6 +137,8 @@ paths:
           description: Message queued/dispatched to phone
         "403":
           description: Recipient or phone not permitted for this API key
+        "422":
+          description: "MMS requested but the selected phone is set to SMS only (code mms_not_supported). Without phone_id/from, SMS-only phones are skipped for MMS."
   /api/v1/messages/incoming:
     get:
       summary: Fetch latest incoming SMS and MMS messages
@@ -200,7 +202,7 @@ paths:
       summary: List connected phones and prepaid balances visible to this API key
       responses:
         "200":
-          description: List of phones
+          description: "List of phones. `mms_send_enabled: false` marks an SMS-only phone that rejects MMS."
   /api/v1/phones/{id}/logs:
     get:
       summary: Activity log of a phone (app log lines plus server events, oldest first). Requires an API key with unrestricted send and receive scope, because the log contains all phone numbers.

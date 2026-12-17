@@ -285,6 +285,41 @@ func TestFullEndToEndGateway(t *testing.T) {
 		t.Fatal("timed out waiting for phone to download mms attachment")
 	}
 
+	// 8b. Mark the phone as SMS only: MMS are rejected (API + UI), SMS still work.
+	resp, raw = uiReq(http.MethodPut, "/api/ui/phones/"+phoneID, map[string]any{
+		"name":             "Nexus 5X (Android 6.0)",
+		"ussd_code":        "*100#",
+		"mms_send_enabled": false,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"mms_send_enabled":false`) {
+		t.Fatalf("disable mms failed (%d): %s", resp.StatusCode, raw)
+	}
+	mmsBody := map[string]any{
+		"to":          "+491701112223",
+		"attachments": []map[string]string{{"filename": "a.jpg", "content_type": "image/jpeg", "data_base64": base64.StdEncoding.EncodeToString(imgBytes)}},
+	}
+	resp, raw = apiReq(http.MethodPost, "/api/v1/messages/send", mmsBody)
+	if resp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(raw), "mms_not_supported") {
+		t.Fatalf("expected 422 mms_not_supported via API, got %d: %s", resp.StatusCode, raw)
+	}
+	resp, raw = uiReq(http.MethodPost, "/api/ui/messages/send", map[string]any{"to": "+491701112223", "phone_id": phoneID, "subject": "x", "body": "y"})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for MMS via UI on SMS-only phone, got %d: %s", resp.StatusCode, raw)
+	}
+	resp, raw = apiReq(http.MethodPost, "/api/v1/messages/send", map[string]any{"to": "+491701112223", "body": "SMS still fine", "wait": true})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sms on SMS-only phone failed (%d): %s", resp.StatusCode, raw)
+	}
+	// Settings saved without the field (older dashboards) keep the current value.
+	resp, raw = uiReq(http.MethodPut, "/api/ui/phones/"+phoneID, map[string]any{"name": "Nexus 5X (Android 6.0)", "ussd_code": "*100#"})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"mms_send_enabled":false`) {
+		t.Fatalf("mms setting not preserved (%d): %s", resp.StatusCode, raw)
+	}
+	resp, raw = uiReq(http.MethodPut, "/api/ui/phones/"+phoneID, map[string]any{"name": "Nexus 5X (Android 6.0)", "ussd_code": "*100#", "mms_send_enabled": true})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"mms_send_enabled":true`) {
+		t.Fatalf("re-enable mms failed (%d): %s", resp.StatusCode, raw)
+	}
+
 	// 9. Register incoming webhook and verify HMAC signature on incoming SMS & MMS
 	type receivedHook struct {
 		sig  string

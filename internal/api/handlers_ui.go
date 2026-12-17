@@ -596,3 +596,36 @@ func decorateAttachmentsUI(msgs []store.Message) []store.Message {
 	}
 	return msgs
 }
+
+func (s *Server) handleUIListPhoneLogs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	p, err := s.store.GetPhoneByID(r.Context(), u.ID, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "phone not found")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 1000
+	}
+	logs, err := s.store.ListPhoneLogs(r.Context(), p.ID, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", "failed to list phone logs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleUIClearPhoneLogs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	p, err := s.store.GetPhoneByID(r.Context(), u.ID, r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "phone not found")
+		return
+	}
+	if err := s.store.ClearPhoneLogs(r.Context(), p.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", "failed to clear phone logs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

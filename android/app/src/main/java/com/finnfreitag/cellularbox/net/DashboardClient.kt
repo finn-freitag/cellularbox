@@ -42,8 +42,14 @@ class DashboardClient(
 
     private var backoffMs = 1500L
 
+    /** Highest log seq sent on the current connection (re-sent from the last ack after reconnects). */
+    @Volatile
+    private var logSentSeq = 0L
+    private val logFlushScheduled = AtomicBoolean(false)
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        GatewayState.remoteSink = { requestLogFlush() }
         connectNow()
         heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive && running.get()) {
@@ -57,6 +63,7 @@ class DashboardClient(
     }
 
     fun stop() {
+        GatewayState.remoteSink = null
         running.set(false)
         connected = false
         reconnectJob?.cancel()
@@ -71,6 +78,40 @@ class DashboardClient(
             backoffMs = 1000L
             reconnectJob?.cancel()
             connectNow()
+        }
+    }
+
+    /** Streams the activity log to the dashboard, batching lines logged within 300 ms. */
+    private fun requestLogFlush() {
+        if (!connected || !logFlushScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            delay(300L)
+            logFlushScheduled.set(false)
+            flushLogs()
+        }
+    }
+
+    @Synchronized
+    private fun flushLogs() {
+        while (connected) {
+            val ws = webSocket ?: return
+            val batch = GatewayState.remoteBatch(logSentSeq, 200)
+            if (batch.isEmpty()) return
+            val entries = JSONArray()
+            for (e in batch) {
+                entries.put(JSONObject().apply {
+                    put("seq", e.seq)
+                    put("ts", e.ts)
+                    put("text", e.text)
+                })
+            }
+            val frame = JSONObject().apply {
+                put("type", "log")
+                put("boot", GatewayState.logBootId)
+                put("entries", entries)
+            }
+            if (!ws.send(frame.toString())) return
+            logSentSeq = batch.last().seq
         }
     }
 
@@ -144,10 +185,12 @@ class DashboardClient(
             }
             connected = true
             backoffMs = 1500L
+            logSentSeq = 0L
             GatewayState.setStatus(GatewayState.Status.ONLINE, "Online")
             GatewayState.log("Connected to dashboard")
             sendHello(webSocket)
             flushOfflineQueue()
+            scope.launch(Dispatchers.IO) { flushLogs() }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -231,6 +274,12 @@ class DashboardClient(
                 val eff = obj.optString("effective_number")
                 if (eff.isNotBlank()) {
                     GatewayState.setStatus(GatewayState.Status.ONLINE, "Online ($eff)")
+                }
+            }
+
+            "log_ack" -> {
+                if (obj.optString("boot") == GatewayState.logBootId) {
+                    GatewayState.remoteAck(obj.optLong("seq"))
                 }
             }
 

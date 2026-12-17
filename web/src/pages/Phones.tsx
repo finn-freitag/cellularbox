@@ -6,6 +6,7 @@ import {
   KeyRound,
   Plus,
   RefreshCw,
+  ScrollText,
   Send,
   Settings2,
   Signal,
@@ -15,6 +16,7 @@ import {
 import { apiFetch, APIError } from '../api/client'
 import type { Phone } from '../api/types'
 import { Dialog } from '../components/Dialog'
+import { PhoneLogDialog } from '../components/PhoneLogDialog'
 import { CopyField, formatTime } from '../components/ui'
 
 interface PhonesProps {
@@ -31,6 +33,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
 
   const [issuedToken, setIssuedToken] = useState<{ name: string; token: string } | null>(null)
   const [editPhone, setEditPhone] = useState<Phone | null>(null)
+  const [logPhone, setLogPhone] = useState<Phone | null>(null)
   const [ussdLoadingId, setUssdLoadingId] = useState<string | null>(null)
   const [keepaliveSendingId, setKeepaliveSendingId] = useState<string | null>(null)
 
@@ -241,6 +244,15 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                   <button
                     type="button"
                     className="icon-btn"
+                    title="Activity log"
+                    aria-label="Activity log"
+                    onClick={() => setLogPhone(p)}
+                  >
+                    <ScrollText size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
                     title="Phone & USSD settings"
                     aria-label="Phone and USSD settings"
                     onClick={() => openEdit(p)}
@@ -403,6 +415,8 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
           ))}
         </div>
       )}
+
+      <PhoneLogDialog phone={logPhone} onClose={() => setLogPhone(null)} onToast={onToast} />
 
       {/* Create Phone Token Dialog */}
       <Dialog open={createOpen} title="Generate Phone Access Token" onClose={() => setCreateOpen(false)}>

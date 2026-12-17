@@ -140,3 +140,11 @@ export interface OverviewData {
   phones: Phone[]
   recent_messages: Message[]
 }
+
+export interface PhoneLog {
+  id: number
+  phone_id: string
+  source: 'phone' | 'server'
+  ts: string
+  text: string
+}

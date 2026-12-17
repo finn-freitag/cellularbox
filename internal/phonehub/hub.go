@@ -73,6 +73,26 @@ type inboundFrame struct {
 	// ussd_result
 	RequestID string `json:"request_id"`
 	Raw       string `json:"raw"`
+
+	// log
+	Boot    string          `json:"boot"`
+	Entries []logFrameEntry `json:"entries"`
+}
+
+type logFrameEntry struct {
+	Seq  int64  `json:"seq"`
+	TS   int64  `json:"ts"`
+	Text string `json:"text"`
+}
+
+// serverLog appends a server-side line to a phone's activity log and streams it to the dashboard.
+func (h *Hub) serverLog(phoneID, userID, format string, args ...any) {
+	text := fmt.Sprintf(format, args...)
+	inserted, err := h.store.AppendPhoneLogs(context.Background(), phoneID, []store.PhoneLog{{Source: "server", Text: text}})
+	if err != nil || len(inserted) == 0 {
+		return
+	}
+	h.events.Publish(userID, "phone.log", map[string]any{"phone_id": phoneID, "logs": inserted})
 }
 
 type Hub struct {
@@ -176,6 +196,9 @@ func (h *Hub) ServePhoneWS(phone store.Phone, ws *websocket.Conn) {
 		"ussd_code":        phone.USSDCode,
 	})
 
+	connectedAt := time.Now()
+	h.serverLog(phone.ID, phone.UserID, "Phone connected (%s)", ws.RemoteAddr())
+
 	// Drain any queued outbound SMS/MMS immediately upon connection.
 	go h.drainQueuedOutbound(pc)
 
@@ -210,6 +233,7 @@ func (h *Hub) ServePhoneWS(phone store.Phone, ws *websocket.Conn) {
 		}
 	}()
 
+	var readErr error
 	defer func() {
 		close(pingDone)
 		close(pc.closed)
@@ -220,6 +244,14 @@ func (h *Hub) ServePhoneWS(phone store.Phone, ws *websocket.Conn) {
 			delete(h.conns, phone.ID)
 		}
 		h.mu.Unlock()
+		reason := "replaced by a newer connection"
+		if stillCurrent {
+			reason = "connection lost"
+			if readErr != nil {
+				reason = readErr.Error()
+			}
+		}
+		h.serverLog(phone.ID, phone.UserID, "Phone disconnected after %s (%s)", time.Since(connectedAt).Round(time.Second), reason)
 		if stillCurrent {
 			if p, err := h.store.GetPhoneByIDAnyUser(context.Background(), phone.ID); err == nil {
 				p.Online = false
@@ -231,6 +263,7 @@ func (h *Hub) ServePhoneWS(phone store.Phone, ws *websocket.Conn) {
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
+			readErr = err
 			return
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -265,6 +298,26 @@ func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
 			go h.checkPhoneKeepalive(h.ctx, p, time.Now().UTC())
 		}
 		_ = pc.sendJSON(map[string]any{"type": "hello_ack", "effective_number": p.PhoneNumber})
+
+	case "log":
+		logs := make([]store.PhoneLog, 0, len(f.Entries))
+		var maxSeq int64
+		for _, e := range f.Entries {
+			if e.Text == "" {
+				continue
+			}
+			logs = append(logs, store.PhoneLog{Source: "phone", TS: store.FormatPhoneTS(e.TS), Boot: f.Boot, Seq: e.Seq, Text: e.Text})
+			maxSeq = max(maxSeq, e.Seq)
+		}
+		inserted, err := h.store.AppendPhoneLogs(ctx, pc.phoneID, logs)
+		if err != nil {
+			slog.Warn("store phone log", "phone_id", pc.phoneID, "err", err)
+			return
+		}
+		_ = pc.sendJSON(map[string]any{"type": "log_ack", "boot": f.Boot, "seq": maxSeq})
+		if len(inserted) > 0 {
+			h.events.Publish(pc.userID, "phone.log", map[string]any{"phone_id": pc.phoneID, "logs": inserted})
+		}
 
 	case "heartbeat", "ping":
 		_ = h.store.TouchPhoneSeen(ctx, pc.phoneID, f.BatteryPct, f.SignalDbm)
@@ -319,6 +372,11 @@ func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
 		if err != nil {
 			return
 		}
+		if f.Error != "" {
+			h.serverLog(pc.phoneID, pc.userID, "Phone reported %s for %s: %s", status, f.MessageID, f.Error)
+		} else {
+			h.serverLog(pc.phoneID, pc.userID, "Phone reported %s for %s", status, f.MessageID)
+		}
 		h.events.Publish(pc.userID, "message.updated", msg)
 		if status == "sent" || status == "delivered" || status == "failed" {
 			h.notifyMessageWaiters(msg)
@@ -337,6 +395,11 @@ func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
 			return
 		}
 		amt, cur := ussd.ParseBalance(f.Raw, p.USSDRegex)
+		if f.Error != "" {
+			h.serverLog(pc.phoneID, pc.userID, "USSD result error: %s", f.Error)
+		} else {
+			h.serverLog(pc.phoneID, pc.userID, "USSD result received")
+		}
 		updated, err := h.store.UpdatePhoneBalance(ctx, pc.phoneID, amt, cur, f.Raw, f.Error)
 		if err == nil {
 			updated.Online = h.IsOnline(pc.phoneID)
@@ -378,6 +441,7 @@ func (h *Hub) DispatchOutbound(msg store.Message) bool {
 	pc := h.conns[msg.PhoneID]
 	h.mu.RUnlock()
 	if pc == nil {
+		h.serverLog(msg.PhoneID, msg.UserID, "Phone offline — %s %s queued until it reconnects", msg.Kind, msg.ID)
 		return false
 	}
 	return h.pushOutboundToConn(pc, msg) == nil
@@ -414,7 +478,13 @@ func (h *Hub) pushOutboundToConn(pc *phoneConn, msg store.Message) error {
 	}
 
 	if err := pc.sendJSON(payload); err != nil {
+		h.serverLog(pc.phoneID, pc.userID, "Push of %s %s failed: %v", msg.Kind, msg.ID, err)
 		return err
+	}
+	if msg.Status == "queued" {
+		h.serverLog(pc.phoneID, pc.userID, "Pushed %s %s to phone (-> %s)", msg.Kind, msg.ID, msg.ToNumber)
+	} else {
+		h.serverLog(pc.phoneID, pc.userID, "Re-pushed %s %s (still %s, no final status from phone yet)", msg.Kind, msg.ID, msg.Status)
 	}
 	if msg.Status == "queued" {
 		if updated, err := h.store.UpdateMessageStatus(context.Background(), pc.phoneID, msg.ID, "dispatched", "", 0); err == nil {
@@ -518,8 +588,10 @@ func (h *Hub) TriggerUSSD(ctx context.Context, phone store.Phone, overrideCode s
 		"request_id": reqID,
 		"code":       code,
 	}); err != nil {
+		h.serverLog(phone.ID, phone.UserID, "USSD %s push failed: %v", code, err)
 		return USSDResult{}, err
 	}
+	h.serverLog(phone.ID, phone.UserID, "Pushed USSD request %s", code)
 
 	if !wait {
 		return USSDResult{}, nil

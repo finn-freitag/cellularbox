@@ -155,7 +155,7 @@ object SimHelper {
     }
 
     @SuppressLint("MissingPermission")
-    private fun readSignalDbm(context: Context): Int {
+    fun readSignalDbm(context: Context): Int {
         return try {
             val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return 0
             val cells = tm.allCellInfo ?: return 0

@@ -118,7 +118,9 @@ export function App() {
   useEffect(() => {
     if (!user) return
     const es = new EventSource('/api/ui/events')
-    es.onmessage = () => {
+    es.onmessage = (ev) => {
+      // Log lines stream at high rate and are consumed by the log viewer only.
+      if (typeof ev.data === 'string' && ev.data.startsWith('{"type":"phone.log"')) return
       void loadAll()
     }
     return () => {

@@ -26,7 +26,9 @@ import com.finnfreitag.cellularbox.config.Prefs
 import com.finnfreitag.cellularbox.net.DashboardClient
 import com.finnfreitag.cellularbox.net.TlsCompat
 import com.finnfreitag.cellularbox.telephony.MmsObserver
+import android.net.NetworkInfo
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -65,7 +67,76 @@ class GatewayService : Service(), GatewayState.Listener {
         }
 
         override fun onLost(network: Network) {
-            GatewayState.log("Network lost [${NetDiag.describe(this@GatewayService)}]")
+            GatewayState.log(
+                "Network lost [${NetDiag.describe(this@GatewayService)}] [${NetDiag.describeRadio(this@GatewayService)}]"
+            )
+            serviceScope.launch { startWifiRecovery() }
+        }
+    }
+
+    // Logs every Wi-Fi state transition (enabled/disabled, associating, disconnected, ...).
+    private var lastWifiState = ""
+    private val wifiReceiver = object : BroadcastReceiver() {
+        @Suppress("DEPRECATION")
+        override fun onReceive(context: Context, intent: Intent?) {
+            val state = when (intent?.action) {
+                WifiManager.WIFI_STATE_CHANGED_ACTION -> when (intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, -1)) {
+                    WifiManager.WIFI_STATE_DISABLED -> "radio disabled"
+                    WifiManager.WIFI_STATE_DISABLING -> "radio disabling"
+                    WifiManager.WIFI_STATE_ENABLED -> "radio enabled"
+                    WifiManager.WIFI_STATE_ENABLING -> "radio enabling"
+                    else -> return
+                }
+                WifiManager.NETWORK_STATE_CHANGED_ACTION -> {
+                    val info = intent.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO) ?: return
+                    info.detailedState?.name ?: return
+                }
+                else -> return
+            }
+            if (state == lastWifiState) return
+            lastWifiState = state
+            GatewayState.log("Wi-Fi $state")
+        }
+    }
+
+    /**
+     * Some old phones (seen on an LG H340n / Android 6) drop Wi-Fi while the screen is off and only
+     * re-associate once the screen turns on. While no network is available, actively ask the Wi-Fi
+     * stack to reconnect and rescan so the gateway comes back without anyone touching the phone.
+     */
+    private var wifiRecoveryJob: Job? = null
+
+    @Suppress("DEPRECATION")
+    private fun startWifiRecovery() {
+        if (wifiRecoveryJob?.isActive == true) return
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        wifiRecoveryJob = serviceScope.launch {
+            val started = System.currentTimeMillis()
+            delay(3_000L)
+            var round = 0
+            while (System.currentTimeMillis() - started < 10 * 60_000L) {
+                if (cm.activeNetworkInfo?.isConnected == true) {
+                    if (round > 0) {
+                        GatewayState.log("Network back after ${(System.currentTimeMillis() - started) / 1000}s of Wi-Fi recovery")
+                    }
+                    return@launch
+                }
+                if (!wm.isWifiEnabled) return@launch
+                if (round == 0) {
+                    GatewayState.log("No network — forcing Wi-Fi reconnect [${NetDiag.describeRadio(this@GatewayService)}]")
+                }
+                try {
+                    if (round % 3 == 0) wm.startScan()
+                    wm.reconnect()
+                } catch (e: Exception) {
+                    GatewayState.log("Wi-Fi reconnect failed: ${e.message}")
+                    return@launch
+                }
+                round++
+                delay(if (round < 12) 5_000L else 15_000L)
+            }
+            GatewayState.log("Wi-Fi recovery gave up after 10 min [${NetDiag.describeRadio(this@GatewayService)}]")
         }
     }
 
@@ -104,6 +175,11 @@ class GatewayService : Service(), GatewayState.Listener {
 
         @Suppress("DEPRECATION")
         registerReceiver(connectivityReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+        registerReceiver(wifiReceiver, IntentFilter().apply {
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+        })
+        GatewayState.log("Gateway started [${NetDiag.describe(this)}] [${NetDiag.describeRadio(this)}]")
         registerReceiver(powerReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -151,6 +227,10 @@ class GatewayService : Service(), GatewayState.Listener {
         GatewayState.removeListener(this)
         try {
             unregisterReceiver(connectivityReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            unregisterReceiver(wifiReceiver)
         } catch (_: Exception) {
         }
         try {

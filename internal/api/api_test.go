@@ -381,6 +381,45 @@ func TestFullEndToEndGateway(t *testing.T) {
 	if strings.Contains(string(raw), "Private SMS not for scoped key") {
 		t.Fatal("scoped API key leaked incoming message from disallowed sender!")
 	}
+	// 12. Phone streams its activity log; a re-sent batch must not create duplicates.
+	logFrame := map[string]any{
+		"type": "log",
+		"boot": "b1",
+		"entries": []map[string]any{
+			{"seq": 1, "ts": time.Now().UnixMilli(), "text": "Screen off [test]"},
+			{"seq": 2, "ts": time.Now().UnixMilli(), "text": "SMS -> +49151 (1 part(s))"},
+		},
+	}
+	wsSend(logFrame)
+	wsSend(logFrame)
+	time.Sleep(150 * time.Millisecond)
+	resp, raw = uiReq(http.MethodGet, "/api/ui/phones/"+phoneID+"/logs", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list phone logs failed (%d): %s", resp.StatusCode, raw)
+	}
+	var logsResp struct {
+		Logs []store.PhoneLog `json:"logs"`
+	}
+	_ = json.Unmarshal(raw, &logsResp)
+	phoneLines, serverLines := 0, 0
+	for _, l := range logsResp.Logs {
+		switch l.Source {
+		case "phone":
+			phoneLines++
+		case "server":
+			serverLines++
+		}
+	}
+	if phoneLines != 2 {
+		t.Fatalf("expected 2 deduplicated phone log lines, got %d: %s", phoneLines, raw)
+	}
+	if serverLines == 0 || !strings.Contains(string(raw), "Pushed sms") || !strings.Contains(string(raw), "Phone connected") {
+		t.Fatalf("expected server-side log lines (connect, push), got: %s", raw)
+	}
+	resp, raw = uiReq(http.MethodDelete, "/api/ui/phones/"+phoneID+"/logs", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear phone logs failed (%d): %s", resp.StatusCode, raw)
+	}
 }
 
 func TestPhoneKeepaliveLifecycle(t *testing.T) {

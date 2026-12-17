@@ -23,6 +23,20 @@ object SmsSender {
 
     private val trackers = ConcurrentHashMap<String, MultipartTracker>()
 
+    /** When each message was handed to the radio, to log how long the radio took to report back. */
+    private val handedToRadioAt = ConcurrentHashMap<String, Long>()
+
+    /** "after 1.2s" since the message was handed to the radio, or "" if unknown (app restarted). */
+    fun elapsedSinceSend(messageId: String): String {
+        val t0 = handedToRadioAt[messageId] ?: return ""
+        val ms = System.currentTimeMillis() - t0
+        return "after %.1fs".format(java.util.Locale.US, ms / 1000.0)
+    }
+
+    fun forgetSendTime(messageId: String) {
+        handedToRadioAt.remove(messageId)
+    }
+
     fun mutablePendingFlags(): Int {
         var flags = PendingIntent.FLAG_UPDATE_CURRENT
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -79,12 +93,17 @@ object SmsSender {
                 )
             }
 
+            handedToRadioAt[messageId] = System.currentTimeMillis()
+            if (handedToRadioAt.size > 200) handedToRadioAt.keys.firstOrNull()?.let { handedToRadioAt.remove(it) }
             if (count == 1) {
                 smsManager.sendTextMessage(to, null, body, sentIntents[0], deliveredIntents[0])
             } else {
                 smsManager.sendMultipartTextMessage(to, null, parts, sentIntents, deliveredIntents)
             }
-            GatewayState.log("SMS -> $to ($count part(s))")
+            GatewayState.log(
+                "SMS $messageId -> $to ($count part(s)) handed to radio " +
+                    "[${com.finnfreitag.cellularbox.service.NetDiag.describeRadio(context)}]"
+            )
         } catch (e: Exception) {
             trackers.remove(messageId)
             val msg = "${e.javaClass.simpleName}: ${e.message ?: "send failed"}"

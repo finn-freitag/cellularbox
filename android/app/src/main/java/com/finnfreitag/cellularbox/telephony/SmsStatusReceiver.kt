@@ -7,6 +7,7 @@ import android.content.Intent
 import android.telephony.SmsManager
 import com.finnfreitag.cellularbox.GatewayState
 import com.finnfreitag.cellularbox.service.GatewayService
+import com.finnfreitag.cellularbox.service.NetDiag
 import com.finnfreitag.cellularbox.store.OfflineQueueDb
 import org.json.JSONObject
 import java.io.File
@@ -22,11 +23,20 @@ class SmsStatusReceiver : BroadcastReceiver() {
             SmsSender.ACTION_SMS_SENT -> {
                 val ok = resultCode == Activity.RESULT_OK
                 val errDesc = if (ok) "" else describeSmsError(resultCode, intent)
+                val elapsed = SmsSender.elapsedSinceSend(msgId)
+                if (!ok) {
+                    GatewayState.log("SMS $msgId radio FAILED $elapsed: $errDesc [${NetDiag.describeRadio(context)}]")
+                }
                 val finalResult = SmsSender.onPartSent(msgId, totalParts, ok, errDesc) ?: return
+                if (finalResult.first == "sent") {
+                    GatewayState.log("SMS $msgId sent by radio $elapsed")
+                }
                 enqueueStatus(context, msgId, finalResult.first, finalResult.second, totalParts)
             }
 
             SmsSender.ACTION_SMS_DELIVERED -> {
+                GatewayState.log("SMS $msgId delivery report ${SmsSender.elapsedSinceSend(msgId)} (result $resultCode)")
+                SmsSender.forgetSendTime(msgId)
                 if (resultCode == Activity.RESULT_OK) {
                     enqueueStatus(context, msgId, "delivered", "", totalParts)
                 }

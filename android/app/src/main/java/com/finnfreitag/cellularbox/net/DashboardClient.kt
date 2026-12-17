@@ -244,6 +244,10 @@ class DashboardClient(
                 val to = obj.optString("to")
                 val body = obj.optString("body")
                 if (msgId.isBlank() || to.isBlank()) return
+                if (!markOutboundHandled(msgId)) {
+                    GatewayState.log("Skipping already-sent SMS $msgId (re-pushed after reconnect)")
+                    return
+                }
                 val prefs = Prefs(context)
                 SmsSender.sendSms(context, prefs, msgId, to, body) { errText ->
                     ws.send(
@@ -278,6 +282,10 @@ class DashboardClient(
                     }
                 }
                 if (msgId.isBlank() || to.isBlank()) return
+                if (!markOutboundHandled(msgId)) {
+                    GatewayState.log("Skipping already-sent MMS $msgId (re-pushed after reconnect)")
+                    return
+                }
                 val prefs = Prefs(context)
                 scope.launch(Dispatchers.IO) {
                     MmsSender.sendMms(context, httpClient, prefs, msgId, to, subject, body, refs) { errText ->
@@ -309,6 +317,22 @@ class DashboardClient(
                 }
             }
         }
+    }
+
+    /**
+     * The dashboard re-pushes every message still in "queued"/"dispatched" state whenever the phone
+     * reconnects (its status report may not have arrived yet). Remember recently handled message IDs
+     * so a flaky connection never sends the same SMS/MMS twice. Returns false if already handled.
+     */
+    @Synchronized
+    private fun markOutboundHandled(messageId: String): Boolean {
+        val sp = context.getSharedPreferences("cellularbox_outbound", Context.MODE_PRIVATE)
+        val recent = sp.getString("handled_ids", "").orEmpty()
+            .split(',').filter { it.isNotBlank() }
+        if (messageId in recent) return false
+        val updated = (recent + messageId).takeLast(500)
+        sp.edit().putString("handled_ids", updated.joinToString(",")).commit()
+        return true
     }
 
     private fun buildWsUrl(baseUrl: String): String? {

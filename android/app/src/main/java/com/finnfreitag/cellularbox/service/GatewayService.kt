@@ -11,8 +11,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.finnfreitag.cellularbox.GatewayState
 import com.finnfreitag.cellularbox.MainActivity
@@ -33,6 +35,8 @@ class GatewayService : Service(), GatewayState.Listener {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var client: DashboardClient? = null
     private var mmsObserver: MmsObserver? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private val connectivityReceiver = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
@@ -51,6 +55,7 @@ class GatewayService : Service(), GatewayState.Listener {
         super.onCreate()
         ensureNotificationChannel()
         startInForeground("Starting CellularBox…")
+        acquireKeepAwakeLocks()
 
         val http = TlsCompat.buildHttpClient(this)
         val dashClient = DashboardClient(this, serviceScope, http)
@@ -101,10 +106,52 @@ class GatewayService : Service(), GatewayState.Listener {
         mmsObserver?.unregister()
         client?.stop()
         serviceScope.cancel()
+        releaseKeepAwakeLocks()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * A gateway phone must react to dashboard pushes within seconds while the screen is off.
+     * Without a partial wake lock the CPU suspends, the WebSocket goes stale and queued SMS are
+     * only sent once the user opens the app. The Wi-Fi lock keeps the radio from entering
+     * power-save modes that drop incoming packets. Both are held for as long as the service runs.
+     */
+    @Suppress("DEPRECATION")
+    private fun acquireKeepAwakeLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CellularBox:Gateway")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            GatewayState.log("Wake lock unavailable: ${e.message}")
+        }
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "CellularBox:Gateway")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            GatewayState.log("Wi-Fi lock unavailable: ${e.message}")
+        }
+    }
+
+    private fun releaseKeepAwakeLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+        wifiLock = null
+    }
 
     override fun onStateChanged(status: GatewayState.Status, detail: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

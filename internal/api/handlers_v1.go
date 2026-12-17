@@ -461,3 +461,29 @@ func (s *Server) decorateMessageV1(m store.Message) store.Message {
 	}
 	return m
 }
+
+// handleV1ListPhoneLogs returns a phone's activity log. The log mentions every number the phone
+// talks to, so only keys without number restrictions may read it.
+func (s *Server) handleV1ListPhoneLogs(w http.ResponseWriter, r *http.Request) {
+	key := currentAPIKey(r)
+	phoneID := r.PathValue("id")
+	if !key.AllowsPhone(phoneID) || key.SendMode != auth.ScopeAll || key.ReceiveMode != auth.ScopeAll {
+		writeErr(w, http.StatusForbidden, "logs_forbidden", "reading phone logs requires an API key with unrestricted send and receive scope for this phone")
+		return
+	}
+	p, err := s.store.GetPhoneByID(r.Context(), key.UserID, phoneID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "phone not found")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 300
+	}
+	logs, err := s.store.ListPhoneLogs(r.Context(), p.ID, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", "failed to list phone logs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}

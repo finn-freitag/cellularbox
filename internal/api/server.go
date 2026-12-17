@@ -133,6 +133,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/messages/{id}/attachments/{attId}", s.requireAPIKey(s.handleV1GetAttachment))
 	s.mux.HandleFunc("GET /api/v1/phones", s.requireAPIKey(s.handleV1ListPhones))
 	s.mux.HandleFunc("POST /api/v1/phones/{id}/ussd", s.requireAPIKey(s.handleV1TriggerUSSD))
+	s.mux.HandleFunc("GET /api/v1/phones/{id}/logs", s.requireAPIKey(s.handleV1ListPhoneLogs))
 
 	// Android Phone Gateway endpoints (Bearer cb_pat_...)
 	s.mux.HandleFunc("GET /api/phone/ws", s.requirePhoneToken(s.handlePhoneWS))

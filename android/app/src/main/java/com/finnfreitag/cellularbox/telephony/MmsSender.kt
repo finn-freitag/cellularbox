@@ -7,11 +7,46 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.finnfreitag.cellularbox.GatewayState
 import com.finnfreitag.cellularbox.config.Prefs
+import android.os.Handler
+import android.os.Looper
+import android.telephony.TelephonyManager
+import com.finnfreitag.cellularbox.service.NetDiag
+import java.util.concurrent.ConcurrentHashMap
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 
 object MmsSender {
+
+    /** Android's MMS service gives up on its own after a few minutes; never let a message hang longer. */
+    private const val RESULT_TIMEOUT_MS = 10 * 60_000L
+
+    /** Packages that host Android's MMS service and need to read the PDU from our FileProvider. */
+    private val MMS_SERVICE_PACKAGES = listOf("com.android.mms.service", "com.android.phone")
+
+    private val handedToServiceAt = ConcurrentHashMap<String, Long>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun elapsedSinceSend(messageId: String): String {
+        val t0 = handedToServiceAt[messageId] ?: return ""
+        return "after %.1fs".format(java.util.Locale.US, (System.currentTimeMillis() - t0) / 1000.0)
+    }
+
+    /** Called by SmsStatusReceiver when Android reported a result; returns false if the watchdog already did. */
+    fun onResult(messageId: String): Boolean {
+        handedToServiceAt.remove(messageId)
+        return timedOut.remove(messageId) == null
+    }
+
+    private val timedOut = ConcurrentHashMap<String, Boolean>()
+
+    @Suppress("DEPRECATION")
+    private fun mobileDataOn(context: Context): Boolean = try {
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+        tm.dataState == TelephonyManager.DATA_CONNECTED || tm.dataState == TelephonyManager.DATA_SUSPENDED
+    } catch (_: Exception) {
+        true
+    }
 
     data class OutboundAttachmentRef(
         val id: String,
@@ -94,12 +129,44 @@ object MmsSender {
                 SmsSender.mutablePendingFlags()
             )
 
+            // Android's MMS service reads the PDU under its own identity: grant it access explicitly.
+            for (pkg in MMS_SERVICE_PACKAGES) {
+                try {
+                    context.grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {
+                }
+            }
+
             val smsManager = SimHelper.getSmsManager(context, prefs.subscriptionId)
+            handedToServiceAt[messageId] = System.currentTimeMillis()
             smsManager.sendMultimediaMessage(context, contentUri, null, null, sentPi)
-            GatewayState.log("MMS -> $to (${parts.size} file(s), ${pduBytes.size} B PDU)")
+            GatewayState.log(
+                "MMS $messageId -> $to (${parts.size} file(s), ${pduBytes.size} B PDU) handed to MMS service " +
+                    "[${NetDiag.describeRadio(context)}]"
+            )
+            if (!mobileDataOn(context)) {
+                GatewayState.log(
+                    "Warning: mobile data is off. MMS are always sent over the carrier's mobile network (not Wi-Fi); " +
+                        "on many Android 6 phones this fails while mobile data is switched off."
+                )
+            }
+            mainHandler.postDelayed({
+                if (handedToServiceAt.remove(messageId) != null) {
+                    timedOut[messageId] = true
+                    val err = "No result from Android's MMS service within ${RESULT_TIMEOUT_MS / 60_000} min" +
+                        if (mobileDataOn(context)) "" else " (mobile data is off — MMS needs the mobile network)"
+                    GatewayState.log("MMS $messageId failed: $err")
+                    try {
+                        pduFile.delete()
+                    } catch (_: Exception) {
+                    }
+                    SmsStatusReceiver.enqueueStatus(context, messageId, "failed", err, maxOf(1, parts.size))
+                }
+            }, RESULT_TIMEOUT_MS)
         } catch (e: Exception) {
             val err = "${e.javaClass.simpleName}: ${e.message ?: "MMS send failed"}"
-            GatewayState.log("MMS failed -> $to: $err")
+            handedToServiceAt.remove(messageId)
+            GatewayState.log("MMS $messageId failed -> $to: $err")
             onFailure(err)
         }
     }

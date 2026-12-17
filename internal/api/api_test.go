@@ -416,6 +416,11 @@ func TestFullEndToEndGateway(t *testing.T) {
 	if serverLines == 0 || !strings.Contains(string(raw), "Pushed sms") || !strings.Contains(string(raw), "Phone connected") {
 		t.Fatalf("expected server-side log lines (connect, push), got: %s", raw)
 	}
+	// A number-restricted API key must not read the log (it lists every number).
+	resp, raw = apiReq(http.MethodGet, "/api/v1/phones/"+phoneID+"/logs", nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("scoped key read phone logs (%d): %s", resp.StatusCode, raw)
+	}
 	resp, raw = uiReq(http.MethodDelete, "/api/ui/phones/"+phoneID+"/logs", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("clear phone logs failed (%d): %s", resp.StatusCode, raw)

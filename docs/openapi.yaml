@@ -201,6 +201,22 @@ paths:
       responses:
         "200":
           description: List of phones
+  /api/v1/phones/{id}/logs:
+    get:
+      summary: Activity log of a phone (app log lines plus server events, oldest first). Requires an API key with unrestricted send and receive scope, because the log contains all phone numbers.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 300, maximum: 3000 }
+      responses:
+        "200":
+          description: "{ logs: [{ id, phone_id, source: phone|server, ts, text }] }"
+        "403":
+          description: Key is restricted to certain numbers or phones
   /api/v1/phones/{id}/ussd:
     post:
       summary: Trigger a live USSD prepaid balance refresh on a phone (requires allow_ussd on API key)

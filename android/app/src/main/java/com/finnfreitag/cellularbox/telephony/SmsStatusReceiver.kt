@@ -43,6 +43,8 @@ class SmsStatusReceiver : BroadcastReceiver() {
             }
 
             SmsSender.ACTION_MMS_SENT -> {
+                val elapsed = MmsSender.elapsedSinceSend(msgId)
+                val firstResult = MmsSender.onResult(msgId)
                 intent.getStringExtra("pdu_path")?.let { path ->
                     try {
                         File(path).delete()
@@ -55,24 +57,29 @@ class SmsStatusReceiver : BroadcastReceiver() {
                     val httpErr = intent.getIntExtra(SmsManager.EXTRA_MMS_HTTP_STATUS, 0)
                     if (httpErr != 0) "MMSC HTTP $httpErr (code $resultCode)" else "MMS error code $resultCode"
                 }
-                GatewayState.log("MMS $msgId status: $status ${err.ifBlank { "" }}".trim())
-                enqueueStatus(context, msgId, status, err, totalParts)
+                GatewayState.log("MMS $msgId result from MMS service $elapsed: $status $err".trim())
+                // A late success still corrects an earlier watchdog "failed"; a late failure is ignored.
+                if (firstResult || ok) {
+                    enqueueStatus(context, msgId, status, err, totalParts)
+                }
             }
         }
     }
 
-    private fun enqueueStatus(context: Context, messageId: String, status: String, error: String, parts: Int) {
-        val uid = "st-${UUID.randomUUID()}"
-        val json = JSONObject().apply {
-            put("type", "message_status")
-            put("uid", uid)
-            put("message_id", messageId)
-            put("status", status)
-            put("error", error)
-            put("parts_count", parts)
-        }.toString()
-        OfflineQueueDb.get(context).enqueueFrame(uid, "message_status", json)
-        GatewayService.nudgeFlush(context)
+    companion object {
+        fun enqueueStatus(context: Context, messageId: String, status: String, error: String, parts: Int) {
+            val uid = "st-${UUID.randomUUID()}"
+            val json = JSONObject().apply {
+                put("type", "message_status")
+                put("uid", uid)
+                put("message_id", messageId)
+                put("status", status)
+                put("error", error)
+                put("parts_count", parts)
+            }.toString()
+            OfflineQueueDb.get(context).enqueueFrame(uid, "message_status", json)
+            GatewayService.nudgeFlush(context)
+        }
     }
 
     private fun describeSmsError(code: Int, intent: Intent): String {

@@ -80,6 +80,17 @@ class GatewayService : Service(), GatewayState.Listener {
         }
     }
 
+    // Shows in the log whether Android manages to bring up the carrier's MMS connection.
+    private val mmsNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            GatewayState.log("Carrier MMS connection up")
+        }
+
+        override fun onLost(network: Network) {
+            GatewayState.log("Carrier MMS connection closed")
+        }
+    }
+
     // Logs every Wi-Fi state transition (enabled/disabled, associating, disconnected, ...).
     private var lastWifiState = ""
     private val wifiReceiver = object : BroadcastReceiver() {
@@ -210,6 +221,14 @@ class GatewayService : Service(), GatewayState.Listener {
                 NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
                 networkCallback
             )
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_MMS)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                mmsNetworkCallback
+            )
         } catch (e: Exception) {
             GatewayState.log("Network callback unavailable: ${e.message}")
         }
@@ -260,6 +279,11 @@ class GatewayService : Service(), GatewayState.Listener {
         try {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
                 .unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+        }
+        try {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .unregisterNetworkCallback(mmsNetworkCallback)
         } catch (_: Exception) {
         }
         mmsObserver?.unregister()

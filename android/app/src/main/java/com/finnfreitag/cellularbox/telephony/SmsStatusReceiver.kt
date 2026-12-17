@@ -55,7 +55,7 @@ class SmsStatusReceiver : BroadcastReceiver() {
                 val status = if (ok) "sent" else "failed"
                 val err = if (ok) "" else {
                     val httpErr = intent.getIntExtra(SmsManager.EXTRA_MMS_HTTP_STATUS, 0)
-                    if (httpErr != 0) "MMSC HTTP $httpErr (code $resultCode)" else "MMS error code $resultCode"
+                    if (httpErr != 0) "MMSC HTTP $httpErr (code $resultCode)" else describeMmsError(resultCode)
                 }
                 GatewayState.log("MMS $msgId result from MMS service $elapsed: $status $err".trim())
                 // A late success still corrects an earlier watchdog "failed"; a late failure is ignored.
@@ -80,6 +80,21 @@ class SmsStatusReceiver : BroadcastReceiver() {
             OfflineQueueDb.get(context).enqueueFrame(uid, "message_status", json)
             GatewayService.nudgeFlush(context)
         }
+    }
+
+    private fun describeMmsError(code: Int): String {
+        val text = when (code) {
+            1 -> "Unspecified MMS error"
+            2 -> "Invalid MMS APN settings on the phone"
+            3 -> "Could not connect to the carrier's MMS network (mobile data off or wrong MMS APN)"
+            4 -> "MMS server (MMSC) HTTP failure"
+            5 -> "I/O error while sending MMS"
+            6 -> "Temporary MMS failure, retry later"
+            7 -> "MMS configuration error (carrier config missing)"
+            8 -> "No mobile data network available for MMS"
+            else -> "MMS error"
+        }
+        return "$text (code $code)"
     }
 
     private fun describeSmsError(code: Int, intent: Intent): String {

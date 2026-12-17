@@ -124,7 +124,9 @@ class DashboardClient(
         val wait = backoffMs
         backoffMs = minOf(backoffMs * 2, 30_000L)
         GatewayState.setStatus(GatewayState.Status.CONNECTING, "Reconnecting (${wait / 1000}s)…")
-        GatewayState.log("Disconnected ($reason) — retry in ${wait / 1000}s")
+        GatewayState.log(
+            "Disconnected ($reason) — retry in ${wait / 1000}s [${com.finnfreitag.cellularbox.service.NetDiag.describe(context)}]"
+        )
         reconnectJob?.cancel()
         reconnectJob = scope.launch(Dispatchers.IO) {
             delay(wait)

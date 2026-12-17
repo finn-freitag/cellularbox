@@ -11,6 +11,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -51,6 +54,38 @@ class GatewayService : Service(), GatewayState.Listener {
         }
     }
 
+    // Fires as soon as any internet-capable network appears, even while in the background,
+    // so the gateway reconnects immediately instead of waiting for the retry backoff.
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            serviceScope.launch {
+                client?.onNetworkAvailable()
+                client?.flushOfflineQueue()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            GatewayState.log("Network lost [${NetDiag.describe(this@GatewayService)}]")
+        }
+    }
+
+    // Logs screen and Doze transitions so the activity log shows what cut the connection.
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            val what = when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> "Screen off"
+                Intent.ACTION_SCREEN_ON -> "Screen on"
+                "android.os.action.DEVICE_IDLE_MODE_CHANGED" -> "Doze state changed"
+                "android.os.action.POWER_SAVE_MODE_CHANGED" -> "Power saver changed"
+                else -> return
+            }
+            GatewayState.log("$what [${NetDiag.describe(context)}]")
+            if (intent?.action == Intent.ACTION_SCREEN_ON) {
+                client?.onNetworkAvailable()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
@@ -69,6 +104,21 @@ class GatewayService : Service(), GatewayState.Listener {
 
         @Suppress("DEPRECATION")
         registerReceiver(connectivityReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+        registerReceiver(powerReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction("android.os.action.DEVICE_IDLE_MODE_CHANGED")
+            addAction("android.os.action.POWER_SAVE_MODE_CHANGED")
+        })
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
+                networkCallback
+            )
+        } catch (e: Exception) {
+            GatewayState.log("Network callback unavailable: ${e.message}")
+        }
 
         dashClient.start()
     }
@@ -101,6 +151,15 @@ class GatewayService : Service(), GatewayState.Listener {
         GatewayState.removeListener(this)
         try {
             unregisterReceiver(connectivityReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            unregisterReceiver(powerReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .unregisterNetworkCallback(networkCallback)
         } catch (_: Exception) {
         }
         mmsObserver?.unregister()

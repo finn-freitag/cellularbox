@@ -41,6 +41,10 @@ export interface Phone {
   balance_raw: string
   balance_updated_at: string
   last_ussd_error: string
+  balance_alert_threshold: string
+  balance_alert_to: string
+  balance_alert_sent_at: string
+  balance_low: boolean
   keepalive_enabled: boolean
   keepalive_interval_days: number
   keepalive_to: string

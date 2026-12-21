@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/finn-freitag/cellularbox/internal/auth"
+	"github.com/finn-freitag/cellularbox/internal/ussd"
 )
 
 const (
@@ -39,6 +40,13 @@ type Phone struct {
 	BalanceRaw       string   `json:"balance_raw"`
 	BalanceUpdatedAt string   `json:"balance_updated_at"`
 	LastUSSDError    string   `json:"last_ussd_error"`
+	// BalanceAlertThreshold is the amount below which the user is notified ("" = alert off).
+	BalanceAlertThreshold string `json:"balance_alert_threshold"`
+	// BalanceAlertTo optionally receives the alert as an SMS sent from this phone.
+	BalanceAlertTo string `json:"balance_alert_to"`
+	// BalanceAlertSentAt is set while the balance is low and the user was already notified.
+	BalanceAlertSentAt string `json:"balance_alert_sent_at"`
+	BalanceLow         bool   `json:"balance_low"`
 	// MMSSendEnabled is false when the user marked the phone as unable to send MMS (SMS only).
 	MMSSendEnabled           bool   `json:"mms_send_enabled"`
 	KeepaliveEnabled         bool   `json:"keepalive_enabled"`
@@ -70,6 +78,7 @@ func (p *Phone) computeDerived() {
 	if strings.TrimSpace(p.KeepaliveBody) == "" {
 		p.KeepaliveBody = DefaultKeepaliveBody
 	}
+	p.BalanceLow = ussd.IsBelow(p.BalanceAmount, p.BalanceAlertThreshold)
 	p.KeepaliveNextAt = ""
 	if p.KeepaliveEnabled && strings.TrimSpace(p.KeepaliveTo) != "" {
 		if nextDue, ok := p.KeepaliveNextDueTime(); ok {
@@ -142,6 +151,9 @@ type PhoneSettingsUpdate struct {
 	KeepaliveBody            string `json:"keepalive_body"`
 	KeepaliveResetOnActivity *bool  `json:"keepalive_reset_on_activity"`
 	MMSSendEnabled           *bool  `json:"mms_send_enabled"`
+	// Omitted alert fields keep their value; an empty threshold turns the alert off.
+	BalanceAlertThreshold *string `json:"balance_alert_threshold"`
+	BalanceAlertTo        *string `json:"balance_alert_to"`
 }
 
 const phoneColumns = `
@@ -154,6 +166,7 @@ const phoneColumns = `
 	keepalive_reset_on_activity, keepalive_started_at, keepalive_last_sent_at,
 	keepalive_last_attempt_at, keepalive_pending_msg_id, last_keepalive_error,
 	mms_send_disabled,
+	balance_alert_threshold, balance_alert_to, balance_alert_sent_at,
 	COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.phone_id = phones.id AND m.direction = 'outbound' AND m.status IN ('sent', 'delivered')), ''),
 	last_seen_at, created_at`
 
@@ -171,6 +184,7 @@ func scanPhone(scanner interface{ Scan(dest ...any) error }) (Phone, error) {
 		&kaReset, &p.KeepaliveStartedAt, &p.KeepaliveLastSentAt,
 		&p.KeepaliveLastAttemptAt, &p.KeepalivePendingMsgID, &p.LastKeepaliveError,
 		&mmsDisabled,
+		&p.BalanceAlertThreshold, &p.BalanceAlertTo, &p.BalanceAlertSentAt,
 		&p.LastOutboundSentAt,
 		&p.LastSeenAt, &p.CreatedAt,
 	)
@@ -366,6 +380,17 @@ func (s *Store) UpdatePhoneSettings(ctx context.Context, userID, phoneID string,
 	if u.MMSSendEnabled != nil {
 		mmsEnabled = *u.MMSSendEnabled
 	}
+	alertThreshold, alertTo := existing.BalanceAlertThreshold, existing.BalanceAlertTo
+	if u.BalanceAlertThreshold != nil {
+		alertThreshold = strings.TrimSpace(*u.BalanceAlertThreshold)
+	}
+	if u.BalanceAlertTo != nil {
+		alertTo = strings.TrimSpace(*u.BalanceAlertTo)
+	}
+	alertSentAt := existing.BalanceAlertSentAt
+	if alertThreshold != existing.BalanceAlertThreshold || alertTo != existing.BalanceAlertTo {
+		alertSentAt = "" // changed alert settings re-arm the alert
+	}
 	kaStartedAt := existing.KeepaliveStartedAt
 	if u.KeepaliveEnabled && (!existing.KeepaliveEnabled || kaStartedAt == "") {
 		kaStartedAt = nowISO()
@@ -385,6 +410,9 @@ func (s *Store) UpdatePhoneSettings(ctx context.Context, userID, phoneID string,
 			keepalive_reset_on_activity = ?,
 			keepalive_started_at = ?,
 			mms_send_disabled = ?,
+			balance_alert_threshold = ?,
+			balance_alert_to = ?,
+			balance_alert_sent_at = ?,
 			last_keepalive_error = CASE WHEN ? = 0 THEN '' ELSE last_keepalive_error END
 		WHERE id = ? AND user_id = ?`,
 		name,
@@ -399,6 +427,9 @@ func (s *Store) UpdatePhoneSettings(ctx context.Context, userID, phoneID string,
 		boolToInt(kaReset),
 		kaStartedAt,
 		boolToInt(!mmsEnabled),
+		alertThreshold,
+		alertTo,
+		alertSentAt,
 		boolToInt(u.KeepaliveEnabled),
 		phoneID, userID,
 	)
@@ -488,6 +519,26 @@ func (s *Store) UpdatePhoneBalance(ctx context.Context, phoneID, amount, currenc
 		return Phone{}, err
 	}
 	return s.GetPhoneByIDAnyUser(ctx, phoneID)
+}
+
+// ClaimBalanceAlert marks the low-balance alert as sent and reports whether this call was the one
+// that did so, so that each drop below the threshold notifies only once.
+func (s *Store) ClaimBalanceAlert(ctx context.Context, phoneID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE phones SET balance_alert_sent_at = ? WHERE id = ? AND balance_alert_sent_at = ''`,
+		nowISO(), phoneID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// RearmBalanceAlert lets the next drop below the threshold notify again.
+func (s *Store) RearmBalanceAlert(ctx context.Context, phoneID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE phones SET balance_alert_sent_at = '' WHERE id = ?`, phoneID)
+	return err
 }
 
 func (s *Store) DeletePhone(ctx context.Context, userID, phoneID string) error {

@@ -72,6 +72,10 @@ components:
         balance_currency: { type: string }
         balance_raw: { type: string }
         balance_updated_at: { type: string }
+        balance_alert_threshold: { type: string, description: "Notify when the balance is below this amount; empty = alert off" }
+        balance_alert_to: { type: string, description: Optional recipient of the alert SMS }
+        balance_alert_sent_at: { type: string, description: Set while the balance is low and the alert was already triggered }
+        balance_low: { type: boolean }
         keepalive_enabled: { type: boolean }
         keepalive_interval_days: { type: integer }
         keepalive_to: { type: string }

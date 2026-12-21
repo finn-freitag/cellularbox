@@ -53,6 +53,24 @@ type WebhookEventPayload struct {
 	} `json:"message"`
 }
 
+// BalanceEventPayload is sent for "balance.low".
+type BalanceEventPayload struct {
+	Event     string `json:"event"`
+	Timestamp string `json:"timestamp"`
+	Phone     struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		PhoneNumber string `json:"phone_number"`
+	} `json:"phone"`
+	Balance struct {
+		Amount    string `json:"amount"`
+		Currency  string `json:"currency"`
+		Threshold string `json:"threshold"`
+		Raw       string `json:"raw"`
+		UpdatedAt string `json:"updated_at"`
+	} `json:"balance"`
+}
+
 type Dispatcher struct {
 	store       *store.Store
 	events      *events.Broker
@@ -117,6 +135,38 @@ func (d *Dispatcher) DispatchIncoming(phone store.Phone, msg store.Message) {
 	}
 }
 
+// DispatchBalanceLow asynchronously triggers all webhooks subscribed to "balance.low" for this phone.
+func (d *Dispatcher) DispatchBalanceLow(phone store.Phone) {
+	hooks, err := d.store.ListWebhooksByUser(d.ctx, phone.UserID)
+	if err != nil {
+		slog.Error("list webhooks for low balance", "err", err, "user_id", phone.UserID)
+		return
+	}
+	const eventName = "balance.low"
+	var payload BalanceEventPayload
+	payload.Event = eventName
+	payload.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	payload.Phone.ID = phone.ID
+	payload.Phone.Name = phone.Name
+	payload.Phone.PhoneNumber = phone.PhoneNumber
+	payload.Balance.Amount = phone.BalanceAmount
+	payload.Balance.Currency = phone.BalanceCurrency
+	payload.Balance.Threshold = phone.BalanceAlertThreshold
+	payload.Balance.Raw = phone.BalanceRaw
+	payload.Balance.UpdatedAt = phone.BalanceUpdatedAt
+
+	for _, wh := range hooks {
+		if !wh.MatchesPhoneEvent(eventName, phone.ID) {
+			continue
+		}
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			_, _ = d.deliverWithRetries(d.ctx, wh, "", eventName, payload, d.RetryDelays)
+		}()
+	}
+}
+
 // SendTest synchronously sends a single test event to the specified webhook and records the delivery.
 func (d *Dispatcher) SendTest(ctx context.Context, wh store.Webhook) (store.WebhookDelivery, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -175,7 +225,7 @@ func (d *Dispatcher) buildPayload(eventName string, phone store.Phone, msg store
 	return p
 }
 
-func (d *Dispatcher) deliverWithRetries(ctx context.Context, wh store.Webhook, msgID, eventName string, payload WebhookEventPayload, delays []time.Duration) (store.WebhookDelivery, error) {
+func (d *Dispatcher) deliverWithRetries(ctx context.Context, wh store.Webhook, msgID, eventName string, payload any, delays []time.Duration) (store.WebhookDelivery, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return store.WebhookDelivery{}, err

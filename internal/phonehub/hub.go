@@ -402,6 +402,9 @@ func (h *Hub) handleFrame(pc *phoneConn, f inboundFrame) {
 		}
 		updated, err := h.store.UpdatePhoneBalance(ctx, pc.phoneID, amt, cur, f.Raw, f.Error)
 		if err == nil {
+			if f.Error == "" && amt != "" {
+				updated = h.CheckBalanceAlert(ctx, updated)
+			}
 			updated.Online = h.IsOnline(pc.phoneID)
 			h.events.Publish(pc.userID, "phone.updated", updated)
 		}
@@ -604,6 +607,65 @@ func (h *Hub) TriggerUSSD(ctx context.Context, phone store.Phone, overrideCode s
 	}
 }
 
+// CheckBalanceAlert notifies the user once when the phone's prepaid balance is below the configured
+// threshold (SMS and "balance.low" webhooks) and re-arms the alert once the balance has recovered.
+func (h *Hub) CheckBalanceAlert(ctx context.Context, p store.Phone) store.Phone {
+	if p.BalanceAlertThreshold == "" {
+		return p
+	}
+	if !p.BalanceLow {
+		if p.BalanceAlertSentAt != "" {
+			if err := h.store.RearmBalanceAlert(ctx, p.ID); err != nil {
+				slog.Error("re-arm low-balance alert", "phone_id", p.ID, "err", err)
+				return p
+			}
+			p.BalanceAlertSentAt = ""
+		}
+		return p
+	}
+	claimed, err := h.store.ClaimBalanceAlert(ctx, p.ID)
+	if err != nil {
+		slog.Error("claim low-balance alert", "phone_id", p.ID, "err", err)
+		return p
+	}
+	if !claimed {
+		return p
+	}
+
+	balance := ussd.FormatBalance(p.BalanceAmount, p.BalanceCurrency)
+	h.serverLog(p.ID, p.UserID, "Prepaid balance low: %s (alert below %s)", balance, p.BalanceAlertThreshold)
+	h.webhooks.DispatchBalanceLow(p)
+
+	if p.BalanceAlertTo != "" {
+		label := p.Name
+		if p.PhoneNumber != "" {
+			label += " (" + p.PhoneNumber + ")"
+		}
+		msg, _, err := h.store.CreateMessage(ctx, store.Message{
+			UserID:     p.UserID,
+			PhoneID:    p.ID,
+			Direction:  "outbound",
+			Kind:       "sms",
+			FromNumber: p.PhoneNumber,
+			ToNumber:   p.BalanceAlertTo,
+			Body:       fmt.Sprintf("CellularBox: low prepaid balance on %s: %s left (alert below %s).", label, balance, p.BalanceAlertThreshold),
+			Status:     "queued",
+			PartsCount: 1,
+		}, nil)
+		if err != nil {
+			slog.Error("create low-balance alert SMS", "phone_id", p.ID, "err", err)
+		} else {
+			h.events.Publish(p.UserID, "message.created", msg)
+			h.DispatchOutbound(msg)
+		}
+	}
+
+	if refreshed, err := h.store.GetPhoneByIDAnyUser(ctx, p.ID); err == nil {
+		return refreshed
+	}
+	return p
+}
+
 // SendKeepaliveNow creates and dispatches a SIM life-sign SMS for phone immediately.
 func (h *Hub) SendKeepaliveNow(ctx context.Context, phone store.Phone) (store.Message, error) {
 	to := strings.TrimSpace(phone.KeepaliveTo)
@@ -693,8 +755,13 @@ func (h *Hub) checkPhoneKeepalive(ctx context.Context, p store.Phone, now time.T
 	}
 }
 
+// ussdRetryDelay spaces out scheduled USSD checks that fail or never answer; without it an
+// overdue check would be repeated on every scheduler tick.
+const ussdRetryDelay = 15 * time.Minute
+
 func (h *Hub) ussdSchedulerLoop() {
 	defer h.wg.Done()
+	lastAttempt := make(map[string]time.Time)
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -712,15 +779,20 @@ func (h *Hub) ussdSchedulerLoop() {
 				if p.USSDIntervalMin <= 0 || p.USSDCode == "" || !h.IsOnline(p.ID) {
 					continue
 				}
+				interval := time.Duration(p.USSDIntervalMin) * time.Minute
+				if last, ok := lastAttempt[p.ID]; ok && now.Sub(last) < min(interval, ussdRetryDelay) {
+					continue
+				}
 				due := false
 				if p.BalanceUpdatedAt == "" {
 					due = true
 				} else if last, err := time.Parse(time.RFC3339Nano, p.BalanceUpdatedAt); err == nil {
-					if now.Sub(last) >= time.Duration(p.USSDIntervalMin)*time.Minute {
+					if now.Sub(last) >= interval {
 						due = true
 					}
 				}
 				if due {
+					lastAttempt[p.ID] = now
 					_, _ = h.TriggerUSSD(h.ctx, p, "", false)
 				}
 			}

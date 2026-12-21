@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import {
   Battery,
+  BellRing,
   Coins,
   HeartPulse,
   KeyRound,
@@ -49,6 +50,9 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
   const [eKaBody, setEKaBody] = useState('CellularBox SIM life-sign')
   const [eKaReset, setEKaReset] = useState(true)
   const [eMmsEnabled, setEMmsEnabled] = useState(true)
+  const [eAlertEnabled, setEAlertEnabled] = useState(false)
+  const [eAlertThreshold, setEAlertThreshold] = useState('')
+  const [eAlertTo, setEAlertTo] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
 
   const openEdit = (p: Phone) => {
@@ -64,6 +68,9 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
     setEKaBody(p.keepalive_body || 'CellularBox SIM life-sign')
     setEKaReset(p.keepalive_reset_on_activity)
     setEMmsEnabled(p.mms_send_enabled !== false)
+    setEAlertEnabled(p.balance_alert_threshold !== '')
+    setEAlertThreshold(p.balance_alert_threshold || '5')
+    setEAlertTo(p.balance_alert_to)
   }
 
   const handleCreate = async (e: FormEvent) => {
@@ -105,11 +112,13 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
           keepalive_body: eKaBody,
           keepalive_reset_on_activity: eKaReset,
           mms_send_enabled: eMmsEnabled,
+          balance_alert_threshold: eAlertEnabled ? eAlertThreshold : '',
+          balance_alert_to: eAlertTo,
         }),
       })
       setEditPhone(null)
       onRefresh()
-      onToast('Saved phone, USSD & life-sign settings')
+      onToast('Saved phone settings')
     } catch (err) {
       onToast(err instanceof APIError ? err.message : 'Failed to update phone', true)
     } finally {
@@ -333,6 +342,7 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                 <div className="between">
                   <span className="row gap-xs muted small strong">
                     <Coins size={14} /> SIM Prepaid Balance {p.ussd_code ? `(${p.ussd_code})` : ''}
+                    {p.balance_low && <span className="badge badge-warn">Low balance</span>}
                   </span>
                   <button
                     type="button"
@@ -359,6 +369,13 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                 {p.last_ussd_error && <div className="text-error small">{p.last_ussd_error}</div>}
                 {p.balance_updated_at && (
                   <div className="muted small">Updated {formatTime(p.balance_updated_at)}</div>
+                )}
+                {p.balance_alert_threshold && (
+                  <div className="muted small">
+                    Alert below {`${p.balance_alert_threshold} ${p.balance_currency}`.trim()}
+                    {p.balance_alert_sent_at && ` · triggered ${formatTime(p.balance_alert_sent_at)}`}
+                    {p.ussd_interval_min === 0 && ' · only checked manually (USSD auto-refresh is off)'}
+                  </div>
                 )}
               </div>
 
@@ -590,6 +607,75 @@ export function PhonesPage({ phones, onRefresh, onToast }: PhonesProps) {
                   Optional Go regex with capture groups <code>$1</code> (amount) and <code>$2</code> (currency), e.g.{' '}
                   <code>Guthaben:\s*([0-9.,]+)\s*(EUR)</code>.
                 </span>
+              </div>
+
+              <div className="balance-box">
+                <div className="between">
+                  <span className="row gap-xs strong">
+                    <BellRing size={15} /> Low-Balance Alert
+                  </span>
+                  <label className="row gap-xs small">
+                    <input
+                      type="checkbox"
+                      checked={eAlertEnabled}
+                      onChange={(e) => {
+                        setEAlertEnabled(e.target.checked)
+                        // The alert depends on regular balance checks, so switch on a daily one.
+                        if (e.target.checked && !eUssdInterval) setEUssdInterval(1440)
+                      }}
+                    />
+                    <span className="strong">Enable</span>
+                  </label>
+                </div>
+                <p className="muted small">
+                  Notifies you once when the prepaid balance falls below an amount, and again only after it has recovered.
+                  Webhooks subscribed to <code>balance.low</code> are triggered too.
+                </p>
+
+                {eAlertEnabled && (
+                  <div className="stack-sm">
+                    <div className="grid-2">
+                      <div className="field">
+                        <label className="field-label" htmlFor="edit-alert-threshold">
+                          Alert below {editPhone.balance_currency && `(${editPhone.balance_currency})`}
+                        </label>
+                        <input
+                          id="edit-alert-threshold"
+                          type="text"
+                          inputMode="decimal"
+                          pattern="\d{1,6}([.,]\d{1,2})?"
+                          title="Amount such as 5 or 2.50"
+                          value={eAlertThreshold}
+                          onChange={(e) => setEAlertThreshold(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label" htmlFor="edit-alert-to">
+                          Send alert SMS to (optional)
+                        </label>
+                        <input
+                          id="edit-alert-to"
+                          type="tel"
+                          placeholder="+491701234567"
+                          value={eAlertTo}
+                          onChange={(e) => setEAlertTo(e.target.value)}
+                        />
+                        <span className="field-hint">
+                          Sent from this SIM, so keep the amount high enough to pay for one SMS.
+                        </span>
+                      </div>
+                    </div>
+                    {!eUssdInterval && (
+                      <div className="alert alert-error">
+                        USSD auto-refresh is off, so the balance is only compared when you check it manually.
+                      </div>
+                    )}
+                    {!eUssdCode.trim() && (
+                      <div className="alert alert-error">Set a prepaid USSD code above, otherwise the balance is unknown.</div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="balance-box">

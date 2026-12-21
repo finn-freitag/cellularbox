@@ -2,6 +2,7 @@ package ussd
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -69,6 +70,27 @@ func FormatBalance(amount, currency string) string {
 		return amount
 	}
 	return amount + " " + currency
+}
+
+var reThreshold = regexp.MustCompile(`^\d{1,6}(?:[.,]\d{1,2})?$`)
+
+// NormalizeThreshold validates a user-entered amount such as "5" or "2,50" and returns it with
+// '.' as decimal separator. Zero and malformed amounts are rejected.
+func NormalizeThreshold(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if !reThreshold.MatchString(s) {
+		return "", false
+	}
+	s = normalizeDecimal(s)
+	v, err := strconv.ParseFloat(s, 64)
+	return s, err == nil && v > 0
+}
+
+// IsBelow reports whether amount is strictly less than threshold. It is false if either is not a number.
+func IsBelow(amount, threshold string) bool {
+	a, errA := strconv.ParseFloat(amount, 64)
+	t, errT := strconv.ParseFloat(threshold, 64)
+	return errA == nil && errT == nil && a < t
 }
 
 func normalizeDecimal(s string) string {

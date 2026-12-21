@@ -13,6 +13,7 @@ import (
 	"github.com/finn-freitag/cellularbox/internal/auth"
 	"github.com/finn-freitag/cellularbox/internal/phonehub"
 	"github.com/finn-freitag/cellularbox/internal/store"
+	"github.com/finn-freitag/cellularbox/internal/ussd"
 )
 
 func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +149,14 @@ func (s *Server) handleUIUpdatePhone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing_keepalive_to", "enter a recipient phone number to enable scheduled life-sign SMS")
 		return
 	}
+	if req.BalanceAlertThreshold != nil && strings.TrimSpace(*req.BalanceAlertThreshold) != "" {
+		threshold, ok := ussd.NormalizeThreshold(*req.BalanceAlertThreshold)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid_balance_alert_threshold", "low-balance alert amount must be a positive number like 5 or 2.50")
+			return
+		}
+		req.BalanceAlertThreshold = &threshold
+	}
 	p, err := s.store.UpdatePhoneSettings(r.Context(), u.ID, phoneID, req)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -162,6 +171,7 @@ func (s *Server) handleUIUpdatePhone(w http.ResponseWriter, r *http.Request) {
 			s.events.Publish(u.ID, "message.updated", map[string]any{"phone_id": p.ID})
 		}
 	}
+	p = s.hub.CheckBalanceAlert(r.Context(), p)
 	p.Online = s.hub.IsOnline(p.ID)
 	s.events.Publish(u.ID, "phone.updated", p)
 	writeJSON(w, http.StatusOK, map[string]any{"phone": p})

@@ -25,14 +25,19 @@ type Webhook struct {
 	CreatedAt          string   `json:"created_at"`
 }
 
-func (w Webhook) MatchesIncoming(event, phoneID, sender string) bool {
+// MatchesPhoneEvent checks everything except the sender filter, which only applies to messages.
+func (w Webhook) MatchesPhoneEvent(event, phoneID string) bool {
 	if !w.Enabled {
 		return false
 	}
 	if len(w.Events) > 0 && !slices.Contains(w.Events, event) {
 		return false
 	}
-	if len(w.PhoneIDs) > 0 && !slices.Contains(w.PhoneIDs, phoneID) {
+	return len(w.PhoneIDs) == 0 || slices.Contains(w.PhoneIDs, phoneID)
+}
+
+func (w Webhook) MatchesIncoming(event, phoneID, sender string) bool {
+	if !w.MatchesPhoneEvent(event, phoneID) {
 		return false
 	}
 	mode := w.FromMode

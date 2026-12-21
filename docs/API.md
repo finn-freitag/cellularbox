@@ -98,7 +98,7 @@ curl -L -o attachment.jpg \
 
 ### 5. List Phones & SIM Prepaid Balance (`GET /api/v1/phones`)
 
-Returns connected phones visible to the API key, including `online`, `phone_number`, `battery_pct`, `balance_amount`, `balance_currency`, and `balance_raw`.
+Returns connected phones visible to the API key, including `online`, `phone_number`, `battery_pct`, `balance_amount`, `balance_currency`, `balance_raw`, and `balance_low` (balance is below the phone's `balance_alert_threshold`).
 
 ### 6. Refresh SIM Balance via USSD (`POST /api/v1/phones/{id}/ussd`)
 
@@ -112,7 +112,7 @@ When an SMS or MMS arrives, CellularBox sends an HTTP `POST` request to every ma
 
 ### Headers
 - `Content-Type: application/json`
-- `X-CellularBox-Event`: `sms.received` | `mms.received` | `webhook.test`
+- `X-CellularBox-Event`: `sms.received` | `mms.received` | `balance.low` | `webhook.test`
 - `X-CellularBox-Delivery`: `whd_...`
 - `X-CellularBox-Timestamp`: Unix epoch seconds
 - `X-CellularBox-Signature`: `sha256=<hex>` — HMAC-SHA256 using the webhook's secret over `<timestamp>.<raw_request_body>`
@@ -135,6 +135,29 @@ When an SMS or MMS arrives, CellularBox sends an HTTP `POST` request to every ma
     "to": "+4915199988877",
     "body": "Verification code: 482910",
     "created_at": "2026-12-12T22:29:59.812Z"
+  }
+}
+```
+
+### Low-Balance Event (`balance.low`)
+
+Sent to webhooks subscribed to `balance.low` when a USSD balance check finds less than the phone's alert amount (**Phones → Settings → Low-Balance Alert**). It fires once per drop and is re-armed when a later check finds the balance at or above that amount. The webhook's sender filter does not apply.
+
+```json
+{
+  "event": "balance.low",
+  "timestamp": "2026-12-22T09:00:05Z",
+  "phone": {
+    "id": "phn_8f1a2b3c4d5e",
+    "name": "Nexus 5X",
+    "phone_number": "+4915199988877"
+  },
+  "balance": {
+    "amount": "4.20",
+    "currency": "EUR",
+    "threshold": "5.00",
+    "raw": "Ihr Guthaben beträgt 4,20 EUR.",
+    "updated_at": "2026-12-22T09:00:04.512Z"
   }
 }
 ```

@@ -92,13 +92,16 @@ export function OverviewPage({
                       <strong>{p.name}</strong>
                       <span className="mono muted small">{p.phone_number || 'Number pending'}</span>
                     </div>
-                    <strong className="num">
-                      {p.balance_amount
-                        ? `${p.balance_amount} ${p.balance_currency}`.trim()
-                        : p.ussd_code
-                          ? 'Balance pending'
-                          : 'No USSD set'}
-                    </strong>
+                    <div className="row gap-sm">
+                      {p.balance_low && <span className="badge badge-warn">Low balance</span>}
+                      <strong className="num">
+                        {p.balance_amount
+                          ? `${p.balance_amount} ${p.balance_currency}`.trim()
+                          : p.ussd_code
+                            ? 'Balance pending'
+                            : 'No USSD set'}
+                      </strong>
+                    </div>
                   </div>
                   <div className="between small muted wrap">
                     <span>

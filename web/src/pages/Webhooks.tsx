@@ -29,6 +29,7 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
   const [enabled, setEnabled] = useState(true)
   const [evSms, setEvSms] = useState(true)
   const [evMms, setEvMms] = useState(true)
+  const [evBalance, setEvBalance] = useState(false)
   const [fromMode, setFromMode] = useState<'all' | 'allowlist'>('all')
   const [fromNumbersRaw, setFromNumbersRaw] = useState('')
   const [selectedPhones, setSelectedPhones] = useState<string[]>([])
@@ -47,6 +48,7 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
     setEnabled(true)
     setEvSms(true)
     setEvMms(true)
+    setEvBalance(false)
     setFromMode('all')
     setFromNumbersRaw('')
     setSelectedPhones([])
@@ -62,6 +64,7 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
     setEnabled(w.enabled)
     setEvSms(w.events.includes('sms.received'))
     setEvMms(w.events.includes('mms.received'))
+    setEvBalance(w.events.includes('balance.low'))
     setFromMode(w.from_mode)
     setFromNumbersRaw(w.from_numbers.join('\n'))
     setSelectedPhones(w.phone_ids)
@@ -74,8 +77,9 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
     const events: string[] = []
     if (evSms) events.push('sms.received')
     if (evMms) events.push('mms.received')
+    if (evBalance) events.push('balance.low')
     if (events.length === 0) {
-      onToast('Select at least one event (SMS or MMS)', true)
+      onToast('Select at least one event', true)
       return
     }
     setSaving(true)
@@ -159,7 +163,7 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
         <div className="page-head-text">
           <h1>Incoming Webhooks</h1>
           <p className="muted">
-            Push incoming SMS and MMS messages in real time to your own HTTP endpoints, signed with HMAC-SHA256 (<code>X-CellularBox-Signature</code>).
+            Push incoming SMS and MMS messages and low-balance alerts in real time to your own HTTP endpoints, signed with HMAC-SHA256 (<code>X-CellularBox-Signature</code>).
           </p>
         </div>
         <div className="page-actions">
@@ -332,6 +336,10 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
                   <span>Incoming MMS (<code>mms.received</code>)</span>
                 </label>
                 <label className="row gap-xs small">
+                  <input type="checkbox" checked={evBalance} onChange={(e) => setEvBalance(e.target.checked)} />
+                  <span>Low prepaid balance (<code>balance.low</code>)</span>
+                </label>
+                <label className="row gap-xs small">
                   <input type="checkbox" checked={inlineMedia} onChange={(e) => setInlineMedia(e.target.checked)} />
                   <span>Include inline base64 MMS attachments (&le; 2 MB)</span>
                 </label>
@@ -368,7 +376,7 @@ export function WebhooksPage({ webhooks, phones, onRefresh, onToast }: WebhooksP
 
             {phones.length > 0 && (
               <div className="field">
-                <span className="field-label">Filter by receiving phone (leave unchecked for all phones)</span>
+                <span className="field-label">Filter by phone (leave unchecked for all phones)</span>
                 <div className="row wrap gap-sm">
                   {phones.map((p) => (
                     <label key={p.id} className="row gap-xs small">
